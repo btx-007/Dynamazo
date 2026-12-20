@@ -1,0 +1,937 @@
+//! The editor window (BUILD_PLAN §8): picture in the middle, loupe, histogram and settings on the right.
+
+use crate::i18n::{tr, trf};
+use crate::panel;
+use crate::prefs::Prefs;
+use crate::worker::{self, Doc, Done, Job, Purpose, Rgb};
+use azo_core::image::Region;
+use azo_ui::history::History;
+use azo_ui::view::{self, CompareMode, View, ZoomPref};
+use crossbeam_channel::{Receiver, Sender};
+use dynamazo_core::screen::Histogram;
+use dynamazo_core::{Develop, SceneStats};
+use egui::{Color32, Key, Modifiers, Pos2, TextureHandle, TextureOptions};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// How long the view and pointer must rest before a sharp part or the loupe is rendered.
+const REST: Duration = Duration::from_millis(180);
+/// Side of the loupe in points.
+const LOUPE: f32 = 300.0;
+/// Largest sharp part rendered for the view, in full-size pixels.
+const MAX_TILE: u64 = 64_000_000;
+
+/// File types the open dialog offers.
+const OPEN_TYPES: &[&str] = &[
+    "rw2", "dng", "cr2", "cr3", "nef", "arw", "orf", "raf", "pef", "srw", "jpg", "jpeg", "tif",
+    "tiff", "png",
+];
+
+/// A sharp render of part of the picture.
+struct Part {
+    gen: u64,
+    region: Region,
+    after: TextureHandle,
+    before: TextureHandle,
+}
+
+/// The opened picture and what the window shows of it.
+struct Opened {
+    doc: Arc<Doc>,
+    before: TextureHandle,
+    after: Option<TextureHandle>,
+    shown_gen: u64,
+    histogram: Option<Histogram>,
+    stats: Option<SceneStats>,
+    ms: f32,
+    tile: Option<Part>,
+    tile_asked: Option<(u64, Region, u32)>,
+    loupe: Option<Part>,
+    loupe_asked: Option<(u64, Region)>,
+}
+
+struct Toast {
+    text: String,
+    error: bool,
+    until: Instant,
+}
+
+/// Screenshot mode for documentation and checks: `DYNAMAZO_SCREENSHOT=out.png` opens the files given on the
+/// command line, waits for the finished preview, saves a picture of the window and quits. Optional:
+/// `DYNAMAZO_SET=drama=moody,depth=strong,exposure=20`, `DYNAMAZO_COMPARE=split|side`, `DYNAMAZO_ZOOM=100`,
+/// `DYNAMAZO_LOUPE=x,y` (a spot in full-size pixels) and `DYNAMAZO_FULLSCREEN=1`.
+struct Demo {
+    shot: PathBuf,
+    set: Option<String>,
+    loupe: Option<Pos2>,
+    zoom: Option<f32>,
+    compare: Option<CompareMode>,
+    fullscreen: bool,
+    stage: u8,
+    frames: u32,
+}
+
+impl Demo {
+    fn from_env() -> Option<Self> {
+        let shot = std::env::var_os("DYNAMAZO_SCREENSHOT")?;
+        let var = |k| std::env::var(k).ok();
+        Some(Self {
+            shot: PathBuf::from(shot),
+            set: var("DYNAMAZO_SET"),
+            loupe: var("DYNAMAZO_LOUPE").and_then(|s| {
+                let (x, y) = s.split_once(',')?;
+                Some(Pos2::new(x.trim().parse().ok()?, y.trim().parse().ok()?))
+            }),
+            zoom: var("DYNAMAZO_ZOOM").and_then(|z| z.parse().ok()),
+            compare: var("DYNAMAZO_COMPARE").and_then(|c| match c.as_str() {
+                "split" => Some(CompareMode::Split),
+                "side" => Some(CompareMode::Side),
+                _ => None,
+            }),
+            fullscreen: var("DYNAMAZO_FULLSCREEN").is_some(),
+            stage: 0,
+            frames: 0,
+        })
+    }
+}
+
+/// Applies `key=value,…` to the settings (the screenshot mode and tests).
+pub fn apply_text(set: &mut Develop, text: &str) -> Result<(), String> {
+    use dynamazo_core::{Depth, Detail, Drama};
+    for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (k, v) = part.split_once('=').ok_or(format!("no value in {part}"))?;
+        let num = || v.parse::<f32>().map_err(|_| format!("not a number: {v}"));
+        let bad = || format!("unknown value: {part}");
+        match k {
+            "depth" => set.depth = Depth::from_key(v).ok_or_else(bad)?,
+            "detail" => set.detail = Detail::from_key(v).ok_or_else(bad)?,
+            "drama" => set.drama = Drama::from_key(v).ok_or_else(bad)?,
+            "tone_compression" => set.tone_compression = num()?,
+            "method_strength" => set.method_strength = num()?,
+            "exposure" => set.exposure = num()?,
+            "shadows" => set.shadows = num()?,
+            "highlights" => set.highlights = num()?,
+            "contrast" => set.contrast = num()?,
+            "blacks" => set.blacks = num()?,
+            "whites" => set.whites = num()?,
+            "structure" => set.structure = num()?,
+            "saturation" => set.saturation = num()?,
+            "temperature" => set.temperature = num()?,
+            "tint" => set.tint = num()?,
+            _ => return Err(format!("unknown setting: {k}")),
+        }
+    }
+    *set = set.clamped();
+    Ok(())
+}
+
+pub struct DynamazoApp {
+    ctx: egui::Context,
+    prefs: Prefs,
+    jobs: Sender<Job>,
+    done: Receiver<Done>,
+    doc: Option<Opened>,
+    /// What the worker is busy with (shown in the status bar).
+    busy: Option<String>,
+    set: Develop,
+    history: History<Develop>,
+    /// Counts setting changes; every preview and sharp part carries the one it was made for.
+    gen: u64,
+    view: View,
+    fullscreen: bool,
+    /// Last view position and when it last changed.
+    view_key: (f32, f32, f32, f32, f32),
+    view_moved: Instant,
+    /// Pointer over the picture (full-size pixels) and since when it rests there.
+    hover: Option<Pos2>,
+    hover_moved: Instant,
+    /// The loupe shows this spot instead of the pointer (screenshot mode).
+    loupe_spot: Option<Pos2>,
+    hold_before: bool,
+    toasts: Vec<Toast>,
+    demo: Option<Demo>,
+    show_about: bool,
+}
+
+impl DynamazoApp {
+    pub fn new(cc: &eframe::CreationContext, prefs: Prefs, files: Vec<PathBuf>) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        let wake = {
+            let c = ctx.clone();
+            move || c.request_repaint()
+        };
+        let (jobs, done) = worker::spawn(wake);
+        let view = View::new(prefs.compare, ZoomPref::Fit);
+        let mut app = Self {
+            ctx,
+            prefs,
+            jobs,
+            done,
+            doc: None,
+            busy: None,
+            set: Develop::default(),
+            history: History::new(tr("history.open"), Develop::default()),
+            gen: 0,
+            view,
+            fullscreen: false,
+            view_key: Default::default(),
+            view_moved: Instant::now(),
+            hover: None,
+            hover_moved: Instant::now(),
+            loupe_spot: None,
+            hold_before: false,
+            toasts: Vec::new(),
+            demo: Demo::from_env(),
+            show_about: false,
+        };
+        if let Some(d) = &app.demo {
+            app.loupe_spot = d.loupe;
+        }
+        if !files.is_empty() {
+            app.open(files);
+        }
+        app
+    }
+
+    fn toast(&mut self, text: impl Into<String>, error: bool) {
+        self.toasts.push(Toast {
+            text: text.into(),
+            error,
+            until: Instant::now() + Duration::from_secs(if error { 8 } else { 4 }),
+        });
+    }
+
+    fn save_prefs(&mut self) {
+        self.prefs.compare = self.view.compare;
+        if let Err(e) = self.prefs.save_to(&Prefs::path()) {
+            self.toast(trf("toast.prefs_failed", &[&e]), true);
+        }
+    }
+
+    fn open(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        if let Some(dir) = paths[0].parent() {
+            self.prefs.last_folder = Some(dir.to_path_buf());
+        }
+        self.busy = Some(if paths.len() == 1 {
+            tr("busy.opening").to_string()
+        } else {
+            trf("busy.merging", &[&paths.len()])
+        });
+        let _ = self.jobs.send(Job::Open(paths));
+    }
+
+    fn open_dialog(&mut self) {
+        let mut d = rfd::FileDialog::new()
+            .set_title(tr("dialog.open_title"))
+            .add_filter(tr("dialog.photos"), OPEN_TYPES);
+        if let Some(f) = &self.prefs.last_folder {
+            d = d.set_directory(f);
+        }
+        if let Some(files) = d.pick_files() {
+            self.open(files);
+        }
+    }
+
+    fn export_dialog(&mut self) {
+        let Some(o) = &self.doc else {
+            return;
+        };
+        let stem = o.doc.paths[0]
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "picture".into());
+        let mut d = rfd::FileDialog::new()
+            .set_title(tr("dialog.export_title"))
+            .set_file_name(format!("{stem}-dynamazo.tif"))
+            .add_filter("TIFF 16 bit", &["tif", "tiff"])
+            .add_filter("JPEG", &["jpg", "jpeg"])
+            .add_filter("PNG", &["png"]);
+        if let Some(f) = o.doc.paths[0].parent() {
+            d = d.set_directory(f);
+        }
+        if let Some(path) = d.save_file() {
+            self.busy = Some(tr("busy.exporting").to_string());
+            let _ = self.jobs.send(Job::Export {
+                set: self.set,
+                path,
+            });
+        }
+    }
+
+    /// The settings changed: render a new preview.
+    fn changed(&mut self) {
+        self.gen += 1;
+        if self.doc.is_some() {
+            let _ = self.jobs.send(Job::Preview {
+                gen: self.gen,
+                set: self.set,
+            });
+        }
+    }
+
+    fn commit(&mut self, label: &str) {
+        self.history.commit(label, &self.set);
+    }
+
+    fn undo(&mut self) {
+        if let Some(s) = self.history.undo() {
+            self.set = s;
+            self.changed();
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some(s) = self.history.redo() {
+            self.set = s;
+            self.changed();
+        }
+    }
+
+    fn reset_all(&mut self) {
+        self.set = Develop::default();
+        self.changed();
+        self.commit(tr("history.reset_all"));
+    }
+
+    fn set_fullscreen(&mut self, on: bool) {
+        if on == self.fullscreen || (on && self.doc.is_none()) {
+            return;
+        }
+        self.fullscreen = on;
+        self.ctx
+            .send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+        if on {
+            self.toast(tr("toast.fullscreen"), false);
+        }
+    }
+
+    fn texture(&self, name: &str, rgb: &Rgb, sharp: bool) -> TextureHandle {
+        let opt = if sharp {
+            TextureOptions::NEAREST
+        } else {
+            TextureOptions::LINEAR
+        };
+        self.ctx.load_texture(name, rgb.color_image(), opt)
+    }
+
+    fn handle_messages(&mut self) {
+        while let Ok(d) = self.done.try_recv() {
+            match d {
+                Done::Opened { doc, original } => {
+                    self.busy = None;
+                    let before = self.texture("before", &original, false);
+                    self.view.reset_for(doc.scene.w, doc.scene.h);
+                    for w in &doc.warnings {
+                        self.toasts.push(Toast {
+                            text: w.clone(),
+                            error: false,
+                            until: Instant::now() + Duration::from_secs(8),
+                        });
+                    }
+                    self.toast(trf("toast.opened", &[&doc.name]), false);
+                    self.doc = Some(Opened {
+                        doc,
+                        before,
+                        after: None,
+                        shown_gen: 0,
+                        histogram: None,
+                        stats: None,
+                        ms: 0.0,
+                        tile: None,
+                        tile_asked: None,
+                        loupe: None,
+                        loupe_asked: None,
+                    });
+                    self.set = Develop::default();
+                    if let Some(text) = self.demo.as_ref().and_then(|d| d.set.clone()) {
+                        if let Err(e) = apply_text(&mut self.set, &text) {
+                            eprintln!("DYNAMAZO_SET: {e}");
+                        }
+                    }
+                    self.history = History::new(tr("history.open"), self.set);
+                    self.changed();
+                }
+                Done::OpenFailed(e) => {
+                    self.busy = None;
+                    self.toast(trf("toast.open_failed", &[&e]), true);
+                    if let Some(d) = &self.demo {
+                        eprintln!("cannot open: {e}");
+                        let _ = d;
+                        self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+                Done::Preview {
+                    gen,
+                    image,
+                    histogram,
+                    stats,
+                    ms,
+                } => {
+                    let tex = self.texture("after", &image, false);
+                    if let Some(o) = &mut self.doc {
+                        o.after = Some(tex);
+                        o.shown_gen = gen;
+                        o.histogram = Some(histogram);
+                        o.stats = Some(stats);
+                        o.ms = ms;
+                    }
+                }
+                Done::Region {
+                    gen,
+                    purpose,
+                    region,
+                    after,
+                    before,
+                } => {
+                    let sharp = purpose == Purpose::Loupe || self.view.zoom >= 2.0;
+                    let part = Part {
+                        gen,
+                        region,
+                        after: self.texture("part", &after, sharp),
+                        before: self.texture("part_before", &before, sharp),
+                    };
+                    if let Some(o) = &mut self.doc {
+                        match purpose {
+                            Purpose::Tile => o.tile = Some(part),
+                            Purpose::Loupe => o.loupe = Some(part),
+                        }
+                    }
+                }
+                Done::Exported(p) => {
+                    self.busy = None;
+                    self.toast(trf("toast.exported", &[&p.display()]), false);
+                }
+                Done::ExportFailed(e) => {
+                    self.busy = None;
+                    self.toast(trf("toast.export_failed", &[&e]), true);
+                }
+            }
+        }
+    }
+
+    /// Sharp part of the view and the loupe, once the view and the pointer rest.
+    fn schedule(&mut self, pointer_down: bool) {
+        let Some(o) = &mut self.doc else {
+            return;
+        };
+        let v = &self.view;
+        let key = (v.zoom, v.center.x, v.center.y, v.pane.x, v.pane.y);
+        if key != self.view_key {
+            self.view_key = key;
+            self.view_moved = Instant::now();
+        }
+        if pointer_down || o.shown_gen != self.gen {
+            return;
+        }
+        let now = Instant::now();
+        // The preview is enlarged on screen: render the visible part at screen sharpness.
+        let preview_scale = o.doc.preview.w as f32 / o.doc.scene.w as f32;
+        if now - self.view_moved >= REST && v.zoom > preview_scale * 1.05 {
+            let region = v.visible_region();
+            let scale = v.zoom.min(1.0);
+            let level = (scale * 1000.0) as u32;
+            let pixels = region.w as u64 * region.h as u64;
+            if pixels > 0 && pixels <= MAX_TILE && o.tile_asked != Some((self.gen, region, level)) {
+                o.tile_asked = Some((self.gen, region, level));
+                let _ = self.jobs.send(Job::Region {
+                    gen: self.gen,
+                    set: self.set,
+                    region,
+                    scale,
+                    purpose: Purpose::Tile,
+                });
+            }
+        }
+        // Loupe: 1:1 around the pointer.
+        if self.prefs.show_loupe && !self.fullscreen {
+            let spot = self.loupe_spot.or(self.hover);
+            if let Some(c) =
+                spot.filter(|_| self.loupe_spot.is_some() || now - self.hover_moved >= REST)
+            {
+                let side = (LOUPE * v.ppp).round() as u32;
+                let x = (c.x as i64 - side as i64 / 2)
+                    .clamp(0, (o.doc.scene.w as i64 - side as i64).max(0));
+                let y = (c.y as i64 - side as i64 / 2)
+                    .clamp(0, (o.doc.scene.h as i64 - side as i64).max(0));
+                let region = Region {
+                    x: x as u32,
+                    y: y as u32,
+                    w: side,
+                    h: side,
+                };
+                if o.loupe_asked != Some((self.gen, region)) {
+                    o.loupe_asked = Some((self.gen, region));
+                    let _ = self.jobs.send(Job::Region {
+                        gen: self.gen,
+                        set: self.set,
+                        region,
+                        scale: 1.0,
+                        purpose: Purpose::Loupe,
+                    });
+                }
+            }
+        }
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.text_edit_focused() {
+            return;
+        }
+        let cmd = Modifiers::COMMAND;
+        let shift = Modifiers::COMMAND | Modifiers::SHIFT;
+        let (open, export, undo, redo, fit, one, zin, zout, full, esc) = ctx.input_mut(|i| {
+            (
+                i.consume_key(cmd, Key::O),
+                i.consume_key(cmd, Key::E) || i.consume_key(cmd, Key::S),
+                i.consume_key(cmd, Key::Z),
+                i.consume_key(shift, Key::Z) || i.consume_key(cmd, Key::Y),
+                i.consume_key(cmd, Key::Num0),
+                i.consume_key(cmd, Key::Num1),
+                i.consume_key(cmd, Key::Plus) || i.consume_key(cmd, Key::Equals),
+                i.consume_key(cmd, Key::Minus),
+                i.consume_key(Modifiers::NONE, Key::F11) || i.consume_key(Modifiers::NONE, Key::F),
+                i.consume_key(Modifiers::NONE, Key::Escape),
+            )
+        });
+        if open {
+            self.open_dialog();
+        }
+        if export && self.busy.is_none() {
+            self.export_dialog();
+        }
+        if undo {
+            self.undo();
+        }
+        if redo {
+            self.redo();
+        }
+        if fit {
+            self.view.set_fit();
+        }
+        if one {
+            self.view.set_percent(100.0);
+        }
+        if zin || zout {
+            self.view.step(zin);
+        }
+        if full {
+            self.set_fullscreen(!self.fullscreen);
+        } else if esc {
+            self.set_fullscreen(false);
+        }
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.open(dropped);
+        }
+    }
+
+    fn menu(&mut self, ui: &mut egui::Ui) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            let has = self.doc.is_some();
+            ui.menu_button(tr("menu.file"), |ui| {
+                if ui
+                    .button(format!("{}  (Ctrl+O)", tr("menu.open")))
+                    .clicked()
+                {
+                    ui.close();
+                    self.open_dialog();
+                }
+                let b = egui::Button::new(format!("{}  (Ctrl+E)", tr("menu.export")));
+                if ui.add_enabled(has && self.busy.is_none(), b).clicked() {
+                    ui.close();
+                    self.export_dialog();
+                }
+                ui.separator();
+                if ui.button(tr("menu.quit")).clicked() {
+                    ui.close();
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            ui.menu_button(tr("menu.edit"), |ui| {
+                let b = egui::Button::new(format!("{}  (Ctrl+Z)", tr("menu.undo")));
+                if ui.add_enabled(self.history.can_undo(), b).clicked() {
+                    ui.close();
+                    self.undo();
+                }
+                let b = egui::Button::new(format!("{}  (Ctrl+Y)", tr("menu.redo")));
+                if ui.add_enabled(self.history.can_redo(), b).clicked() {
+                    ui.close();
+                    self.redo();
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(has, egui::Button::new(tr("menu.reset_all")))
+                    .clicked()
+                {
+                    ui.close();
+                    self.reset_all();
+                }
+            });
+            ui.menu_button(tr("menu.view"), |ui| {
+                if ui.button(format!("{}  (Ctrl+0)", tr("zoom.fit"))).clicked() {
+                    ui.close();
+                    self.view.set_fit();
+                }
+                if ui.button(tr("zoom.fill")).clicked() {
+                    ui.close();
+                    self.view.set_fill();
+                }
+                if ui.button("100 %  (Ctrl+1)").clicked() {
+                    ui.close();
+                    self.view.set_percent(100.0);
+                }
+                ui.separator();
+                for (m, k) in compare_modes() {
+                    if ui.radio(self.view.compare == m, tr(k)).clicked() {
+                        ui.close();
+                        self.view.compare = m;
+                        self.save_prefs();
+                    }
+                }
+                ui.separator();
+                if ui
+                    .checkbox(&mut self.prefs.show_loupe, tr("menu.loupe"))
+                    .changed()
+                {
+                    self.save_prefs();
+                }
+                let b = egui::Button::new(format!("{}  (F)", tr("menu.fullscreen")));
+                if ui.add_enabled(has, b).clicked() {
+                    ui.close();
+                    self.set_fullscreen(true);
+                }
+            });
+            ui.menu_button(tr("menu.language"), |ui| {
+                for (code, name) in azo_ui::i18n::LANGUAGES {
+                    if ui.radio(self.prefs.language == *code, *name).clicked() {
+                        ui.close();
+                        if self.prefs.language != *code {
+                            self.prefs.language = code.to_string();
+                            self.save_prefs();
+                            self.toast(tr("toast.language"), false);
+                        }
+                    }
+                }
+            });
+            ui.menu_button(tr("menu.help"), |ui| {
+                if ui.button(tr("menu.about")).clicked() {
+                    ui.close();
+                    self.show_about = true;
+                }
+            });
+        });
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if ui.button(tr("menu.open")).clicked() {
+                self.open_dialog();
+            }
+            ui.separator();
+            let undo = ui
+                .add_enabled(self.history.can_undo(), egui::Button::new("↶"))
+                .on_hover_text(format!("{}  (Ctrl+Z)", tr("menu.undo")));
+            if undo.clicked() {
+                self.undo();
+            }
+            let redo = ui
+                .add_enabled(self.history.can_redo(), egui::Button::new("↷"))
+                .on_hover_text(format!("{}  (Ctrl+Y)", tr("menu.redo")));
+            if redo.clicked() {
+                self.redo();
+            }
+            ui.separator();
+            for (m, k) in compare_modes() {
+                if ui.selectable_label(self.view.compare == m, tr(k)).clicked() {
+                    self.view.compare = m;
+                    self.save_prefs();
+                }
+            }
+            let hold = ui
+                .add(egui::Button::new(tr("tool.hold")).sense(egui::Sense::click_and_drag()))
+                .on_hover_text(tr("tool.hold_hint"));
+            self.hold_before = hold.is_pointer_button_down_on();
+            ui.separator();
+            if ui.button(tr("zoom.fit")).clicked() {
+                self.view.set_fit();
+            }
+            if ui.button("100 %").clicked() {
+                self.view.set_percent(100.0);
+            }
+            if ui.button("−").clicked() {
+                self.view.step(false);
+            }
+            if ui.button("+").clicked() {
+                self.view.step(true);
+            }
+            ui.separator();
+            if ui
+                .add_enabled(self.doc.is_some(), egui::Button::new("⛶"))
+                .on_hover_text(format!("{}  (F)", tr("menu.fullscreen")))
+                .clicked()
+            {
+                self.set_fullscreen(true);
+            }
+        });
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_centered(|ui| {
+            if let Some(b) = &self.busy {
+                ui.spinner();
+                ui.label(b);
+                ui.separator();
+            }
+            if let Some(o) = &self.doc {
+                ui.label(format!("{} × {} px", o.doc.scene.w, o.doc.scene.h));
+                if let Some(s) = o.stats {
+                    ui.separator();
+                    ui.label(trf("status.range", &[&format!("{:.1}", s.high - s.low)]));
+                }
+                ui.separator();
+                ui.label(trf("status.preview", &[&format!("{:.0}", o.ms)]));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let busy = self.busy.is_some();
+                let b = egui::Button::new(tr("button.export")).selected(true);
+                if ui.add_enabled(self.doc.is_some() && !busy, b).clicked() {
+                    self.export_dialog();
+                }
+            });
+        });
+    }
+
+    fn right_panel(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.add_space(6.0);
+            let o = self.doc.as_ref();
+            if self.prefs.show_loupe {
+                let tex = o
+                    .and_then(|o| o.loupe.as_ref())
+                    .filter(|p| p.gen == self.gen)
+                    .map(|p| {
+                        if self.hold_before {
+                            &p.before
+                        } else {
+                            &p.after
+                        }
+                    });
+                ui.vertical_centered(|ui| panel::loupe(ui, tex, LOUPE));
+                ui.add_space(6.0);
+            }
+            panel::histogram(ui, o.and_then(|o| o.histogram.as_ref()));
+            ui.add_space(6.0);
+            let enabled = self.doc.is_some();
+            let mut set = self.set;
+            let out = ui
+                .add_enabled_ui(enabled, |ui| panel::settings(ui, &mut set))
+                .inner;
+            if out.edit.changed && set != self.set {
+                self.set = set;
+                self.changed();
+            }
+            if out.edit.committed {
+                self.commit(&out.label);
+            }
+        });
+    }
+
+    fn image_view(&mut self, ui: &mut egui::Ui) {
+        let quick = self.hold_before
+            || (ui.input(|i| i.key_down(Key::Backslash)) && !ui.ctx().text_edit_focused());
+        let gen = self.gen;
+        let layers = self.doc.as_ref().map(|o| view::Layers {
+            after: o.after.as_ref(),
+            before: &o.before,
+            tile: o
+                .tile
+                .as_ref()
+                .filter(|t| t.gen == gen)
+                .map(|t| (&t.after, &t.before, t.region)),
+            overlay: None,
+            quick_before: quick,
+            bg: Color32::from_gray(30),
+            info: if self.fullscreen {
+                String::new()
+            } else {
+                o.doc.name.clone()
+            },
+        });
+        let out = view::show(ui, &mut self.view, layers);
+        if out.hover != self.hover {
+            self.hover = out.hover;
+            self.hover_moved = Instant::now();
+        }
+    }
+
+    fn toasts(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        self.toasts.retain(|t| t.until > now);
+        if self.toasts.is_empty() {
+            return;
+        }
+        egui::Area::new(egui::Id::unique("toasts"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -44.0))
+            .show(ctx, |ui| {
+                for t in &self.toasts {
+                    let fill = if t.error {
+                        Color32::from_rgb(120, 30, 30)
+                    } else {
+                        Color32::from_gray(50)
+                    };
+                    egui::Frame::popup(ui.style()).fill(fill).show(ui, |ui| {
+                        ui.label(&t.text);
+                    });
+                }
+            });
+        ctx.request_repaint_after(Duration::from_millis(250));
+    }
+
+    fn about(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_about;
+        egui::Window::new("Dynamazo")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(tr("about.text"));
+                ui.label(format!(
+                    "{} {}",
+                    tr("about.version"),
+                    env!("CARGO_PKG_VERSION")
+                ));
+            });
+        self.show_about = open;
+    }
+
+    fn demo_tick(&mut self, ctx: &egui::Context) {
+        let Some(mut d) = self.demo.take() else {
+            return;
+        };
+        match d.stage {
+            0 => {
+                if let Some(o) = &self.doc {
+                    if o.shown_gen == self.gen && self.gen > 0 {
+                        if let Some(z) = d.zoom {
+                            self.view.set_percent(z);
+                        }
+                        if let Some(c) = d.compare {
+                            self.view.compare = c;
+                        }
+                        if d.fullscreen {
+                            self.set_fullscreen(true);
+                        }
+                        d.stage = 1;
+                    }
+                }
+            }
+            1 => {
+                d.frames += 1;
+                let o = self.doc.as_ref().unwrap();
+                let preview_scale = o.doc.preview.w as f32 / o.doc.scene.w as f32;
+                let tile_ok = self.view.zoom <= preview_scale * 1.05
+                    || o.tile.as_ref().is_some_and(|t| t.gen == self.gen);
+                let loupe_ok = d.loupe.is_none()
+                    || self.fullscreen
+                    || o.loupe.as_ref().is_some_and(|t| t.gen == self.gen);
+                if (tile_ok && loupe_ok && d.frames > 10) || d.frames > 3000 {
+                    let path = d.shot.clone();
+                    let wake = ctx.clone();
+                    let cb = egui::ScreenshotCallback::new(move |img| {
+                        let mut out =
+                            azo_core::image::ImageF32::new(img.width() as u32, img.height() as u32);
+                        for (o, c) in out.data.iter_mut().zip(img.pixels()) {
+                            *o = [c.r(), c.g(), c.b()].map(|v| v as f32 / 255.0);
+                        }
+                        let opt = azo_io::SaveOptions {
+                            bit_depth: 8,
+                            transfer: azo_io::Transfer::Encoded,
+                            ..Default::default()
+                        };
+                        if let Err(e) = azo_io::save(&path, &out, opt) {
+                            eprintln!("screenshot: {e:#}");
+                        }
+                        wake.send_viewport_cmd(egui::ViewportCommand::Close);
+                        wake.request_repaint();
+                    });
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(cb));
+                    d.stage = 2;
+                }
+            }
+            _ => {}
+        }
+        ctx.request_repaint();
+        self.demo = Some(d);
+    }
+}
+
+fn compare_modes() -> [(CompareMode, &'static str); 3] {
+    [
+        (CompareMode::Single, "compare.single"),
+        (CompareMode::Split, "compare.split"),
+        (CompareMode::Side, "compare.side"),
+    ]
+}
+
+impl eframe::App for DynamazoApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_messages();
+        self.demo_tick(ctx);
+        self.shortcuts(ctx);
+        let down = ctx.input(|i| i.pointer.any_down());
+        self.schedule(down);
+        let waiting = self.doc.as_ref().is_some_and(|o| o.shown_gen != self.gen);
+        if self.busy.is_some() || waiting || self.hover.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if !self.fullscreen {
+            egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
+            egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
+            egui::Panel::bottom("status")
+                .exact_size(32.0)
+                .show(ui, |ui| self.status_bar(ui));
+            egui::Panel::right("right")
+                .exact_size(360.0)
+                .resizable(false)
+                .show(ui, |ui| self.right_panel(ui));
+        }
+        egui::CentralPanel::no_frame().show(ui, |ui| self.image_view(ui));
+        self.about(&ctx);
+        self.toasts(&ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dynamazo_core::{Depth, Drama};
+
+    #[test]
+    fn settings_from_text() {
+        let mut s = Develop::default();
+        apply_text(&mut s, "drama=moody, depth=strong,exposure=20,shadows=500").unwrap();
+        assert_eq!(s.drama, Drama::Moody);
+        assert_eq!(s.depth, Depth::Strong);
+        assert_eq!(s.exposure, 20.0);
+        assert_eq!(s.shadows, 100.0);
+        assert!(apply_text(&mut s, "drama=loud").is_err());
+        assert!(apply_text(&mut s, "colour=3").is_err());
+        assert!(apply_text(&mut s, "exposure").is_err());
+    }
+}

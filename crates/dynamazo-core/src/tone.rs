@@ -8,7 +8,7 @@ use crate::settings::{Depth, Detail, Develop, Drama, EXPOSURE_EV};
 use alloc::vec::Vec;
 use azo_core::blur::{guided_filter, radius_px};
 use azo_core::color::{linear_to_oklab, luma709, oklab_to_linear};
-use azo_core::image::{GrayF32, ImageF32};
+use azo_core::image::{GrayF32, ImageF32, Region};
 use azo_core::math::{clamp01, expf, powf, smooth, sqrtf};
 use azo_core::par;
 
@@ -336,44 +336,91 @@ fn soft(d: f32, limit: f32) -> f32 {
     d / sqrtf(1.0 + (d / limit) * (d / limit))
 }
 
+/// Everything a pixel needs, worked out once per render.
+struct Pass<'a> {
+    scene: &'a ImageF32,
+    l: &'a Layers,
+    m: Method,
+    curve: Curve,
+    display: Display,
+    shift: f32,
+    color: f32,
+}
+
+impl<'a> Pass<'a> {
+    fn new(scene: &'a ImageF32, l: &'a Layers, set: &Develop) -> Self {
+        let set = set.clamped();
+        let m = Method::new(&set);
+        let curve = Curve::new(&set, &m, &l.stats);
+        // White depends on the picture and the curve, not on Exposure, which would cancel itself otherwise.
+        let display = Display::new(l.source, curve.at(l.stats.high));
+        let shift = set.exposure / 100.0 * EXPOSURE_EV - l.stats.anchor;
+        let follow = powf(
+            (curve.slope * display.slope()).clamp(0.2, 2.0),
+            COLOR_FOLLOW,
+        );
+        let own = match l.source {
+            Source::Scene => COLOR,
+            Source::Photo => 1.0,
+        };
+        let color = (1.0 + set.saturation / 100.0) * own * follow;
+        Self {
+            scene,
+            l,
+            m,
+            curve,
+            display,
+            shift,
+            color,
+        }
+    }
+
+    #[inline]
+    fn pixel(&self, i: usize) -> [f32; 3] {
+        let (l, m) = (self.l, &self.m);
+        let (x, b) = (l.x.data[i], l.smooth[2].data[i]);
+        let (s1, s2) = (l.smooth[0].data[i], l.smooth[1].data[i]);
+        let d = [x - s1, s1 - s2, s2 - b];
+        let all = x - b;
+        let mut ev = self.curve.at(b + (1.0 - m.local) * all + self.shift) + m.local * all;
+        let calm = smooth(NOISE.0, NOISE.1, b);
+        for c in 0..3 {
+            let k = if m.extra[c] > 0.0 { calm } else { 1.0 };
+            ev += m.extra[c] * k * soft(d[c], DETAIL_LIMIT[c]);
+        }
+        let (s, g) = (self.scene.data[i], l.gains);
+        recolor(
+            [s[0] * g[0], s[1] * g[1], s[2] * g[2]],
+            self.display.at(ev),
+            self.color,
+        )
+    }
+}
+
 /// Develops a picture; the result is linear, 0..1. `l` must belong to `scene` and the same white balance.
 pub fn render(scene: &ImageF32, l: &Layers, set: &Develop) -> ImageF32 {
-    let set = set.clamped();
-    let m = Method::new(&set);
-    let curve = Curve::new(&set, &m, &l.stats);
-    // White depends on the picture and the curve, not on Exposure, which would cancel itself otherwise.
-    let display = Display::new(l.source, curve.at(l.stats.high));
-    let shift = set.exposure / 100.0 * EXPOSURE_EV - l.stats.anchor;
-    let follow = powf(
-        (curve.slope * display.slope()).clamp(0.2, 2.0),
-        COLOR_FOLLOW,
-    );
-    let own = match l.source {
-        Source::Scene => COLOR,
-        Source::Photo => 1.0,
-    };
-    let color = (1.0 + set.saturation / 100.0) * own * follow;
-    let g = l.gains;
+    let pass = Pass::new(scene, l, set);
     let mut out = ImageF32::new(scene.w, scene.h);
     par::for_each_chunk_mut(&mut out.data, |start, chunk| {
         for (j, p) in chunk.iter_mut().enumerate() {
-            let i = start + j;
-            let (x, b) = (l.x.data[i], l.smooth[2].data[i]);
-            let (s1, s2) = (l.smooth[0].data[i], l.smooth[1].data[i]);
-            let d = [x - s1, s1 - s2, s2 - b];
-            let all = x - b;
-            let mut ev = curve.at(b + (1.0 - m.local) * all + shift) + m.local * all;
-            let calm = smooth(NOISE.0, NOISE.1, b);
-            for c in 0..3 {
-                let k = if m.extra[c] > 0.0 { calm } else { 1.0 };
-                ev += m.extra[c] * k * soft(d[c], DETAIL_LIMIT[c]);
-            }
-            let s = scene.data[i];
-            *p = recolor(
-                [s[0] * g[0], s[1] * g[1], s[2] * g[2]],
-                display.at(ev),
-                color,
-            );
+            *p = pass.pixel(start + j);
+        }
+    });
+    out
+}
+
+/// Develops only part of a picture, for a sharp view of a zoomed-in area. Same result as cutting the region
+/// out of [`render`].
+pub fn render_region(scene: &ImageF32, l: &Layers, set: &Develop, r: Region) -> ImageF32 {
+    let r = r.clip(scene.w, scene.h);
+    let pass = Pass::new(scene, l, set);
+    let mut out = ImageF32::new(r.w, r.h);
+    let w = r.w.max(1) as usize;
+    par::for_each_chunk_mut(&mut out.data, |start, chunk| {
+        for (j, p) in chunk.iter_mut().enumerate() {
+            let k = start + j;
+            let (x, y) = (r.x as usize + k % w, r.y as usize + k / w);
+            *p = pass.pixel(y * scene.w as usize + x);
         }
     });
     out

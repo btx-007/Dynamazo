@@ -1,0 +1,30 @@
+[package]
+name = "dynamazo-app"
+description = "Dynamazo desktop editor (egui)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "dynamazo"
+path = "src/main.rs"
+
+[dependencies]
+azo-core = { workspace = true, features = ["std"] }
+azo-io = { workspace = true }
+azo-ui = { workspace = true }
+dynamazo-core = { workspace = true }
+dynamazo-merge = { workspace = true }
+anyhow = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+directories = "6"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "persistence"] }
+egui = "0.38"
+rfd = "0.18"
+crossbeam-channel = "0.5"
+# Keeps freed memory mapped: a render makes many full-size images.
+mimalloc = { version = "0.1", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["x11", "wayland"] }

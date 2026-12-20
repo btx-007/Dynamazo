@@ -5,6 +5,7 @@ members = [
     "crates/dynamazo-raw",
     "crates/dynamazo-merge",
     "crates/dynamazo-cli",
+    "crates/dynamazo-app",
 ]
 
 [workspace.package]
@@ -16,6 +17,7 @@ license = "Apache-2.0"
 # Shared azo crates from a Silverazo checkout next to this folder.
 azo-core = { path = "../Silverazo/crates/azo-core", default-features = false }
 azo-io = { path = "../Silverazo/crates/azo-io" }
+azo-ui = { path = "../Silverazo/crates/azo-ui" }
 dynamazo-core = { path = "crates/dynamazo-core" }
 dynamazo-raw = { path = "crates/dynamazo-raw" }
 dynamazo-merge = { path = "crates/dynamazo-merge" }
@@ -34,6 +36,8 @@ opt-level = 3
 [profile.dev.package.dynamazo-raw]
 opt-level = 3
 [profile.dev.package.dynamazo-merge]
+opt-level = 3
+[profile.dev.package.azo-ui]
 opt-level = 3
 [profile.dev.package.azo-core]
 opt-level = 3

@@ -177,3 +177,49 @@ fn nonsense_settings_are_repaired() {
     );
     assert_eq!(Detail::from_key("rich"), Some(Detail::Rich));
 }
+
+#[test]
+fn a_region_matches_the_whole_picture() {
+    let mut scene = ImageF32::new(90, 60);
+    for (i, p) in scene.data.iter_mut().enumerate() {
+        let (x, y) = ((i % 90) as f32, (i / 90) as f32);
+        *p = [
+            0.02 + x * 0.03,
+            0.05 + y * 0.01,
+            0.4 * (x * 0.3).sin().abs(),
+        ];
+    }
+    let set = Develop {
+        drama: crate::Drama::Rough,
+        ..Develop::default()
+    };
+    let l = Layers::new(&scene, Source::Scene, &set, None);
+    let all = render(&scene, &l, &set);
+    let r = Region {
+        x: 31,
+        y: 7,
+        w: 40,
+        h: 50,
+    };
+    let part = render_region(&scene, &l, &set, r);
+    assert_eq!((part.w, part.h), (40, 50));
+    for y in 0..50 {
+        for x in 0..40 {
+            let a = all.data[(y + 7) * 90 + x + 31];
+            assert_eq!(part.data[y * 40 + x], a);
+        }
+    }
+    // A region over the edge is clipped.
+    let edge = render_region(
+        &scene,
+        &l,
+        &set,
+        Region {
+            x: 80,
+            y: 50,
+            w: 40,
+            h: 40,
+        },
+    );
+    assert_eq!((edge.w, edge.h), (10, 10));
+}

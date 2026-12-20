@@ -6,8 +6,9 @@
 
 extern crate alloc;
 
+pub mod screen;
 pub mod settings;
 pub mod tone;
 
 pub use settings::{Depth, Detail, Develop, Drama};
-pub use tone::{develop, render, Layers, SceneStats, Source};
+pub use tone::{develop, render, render_region, Layers, SceneStats, Source};
