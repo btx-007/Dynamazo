@@ -10,14 +10,35 @@ use azo_core::image::{ImageF32, Region};
 use crossbeam_channel::{Receiver, Sender};
 use dynamazo_core::screen::{srgb8, Histogram};
 use dynamazo_core::{render, render_region, Develop, Layers, SceneStats, Source};
+use dynamazo_merge::find::{find_series, Found};
 use dynamazo_merge::series::{name, open_single};
-use dynamazo_merge::{MergeOptions, Series};
+use dynamazo_merge::{Frame, MergeOptions, Series};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 /// Long edge of the preview the sliders work on (BUILD_PLAN §8).
 pub const PREVIEW_EDGE: u32 = 1600;
+/// Long edge of the photo thumbnails in the merge window.
+const THUMB_EDGE: u32 = 240;
+
+/// One photo of a series as the merge window lists it.
+#[derive(Clone)]
+pub struct ShotRow {
+    pub name: String,
+    pub ev: f64,
+    /// Shutter time, aperture and ISO.
+    pub exposure: String,
+    pub thumb: Rgb,
+}
+
+/// How each photo was used in the last merge preview.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Use {
+    pub included: bool,
+    pub fine: bool,
+    pub moved: f32,
+}
 
 /// An opened photo or merge.
 pub struct Doc {
@@ -63,6 +84,24 @@ pub enum Purpose {
 
 pub enum Job {
     Open(Vec<PathBuf>),
+    /// Reads a series for the merge window. `step` gives the exposures when the files do not.
+    Gather {
+        paths: Vec<PathBuf>,
+        step: Option<f64>,
+    },
+    MergePreview {
+        gen: u64,
+        opt: MergeOptions,
+        keep: Vec<bool>,
+        /// Exposure for looking only, in EV.
+        look: f32,
+    },
+    /// The full-size merge, which then opens in the editor.
+    Create {
+        opt: MergeOptions,
+        keep: Vec<bool>,
+    },
+    Find(PathBuf),
     Preview {
         gen: u64,
         set: Develop,
@@ -82,6 +121,25 @@ pub enum Job {
 }
 
 pub enum Done {
+    Gathered {
+        rows: Vec<ShotRow>,
+        reference: usize,
+        warnings: Vec<String>,
+    },
+    /// `needs_step`: the files do not say how they were exposed.
+    GatherFailed {
+        message: String,
+        needs_step: bool,
+    },
+    MergePreview {
+        gen: u64,
+        image: Rgb,
+        uses: Vec<Use>,
+        warnings: Vec<String>,
+        ms: f32,
+    },
+    MergeFailed(String),
+    Found(Result<Vec<Found>, String>),
     Opened {
         doc: Arc<Doc>,
         original: Rgb,
@@ -111,8 +169,17 @@ struct Cached {
     layers: Layers,
 }
 
+/// The series in the merge window with small versions of its photos.
+struct Session {
+    series: Series,
+    frames: Vec<Frame>,
+    /// Positions of the chosen photos from the last aligned preview, which only change with the choice.
+    placed: Option<(Vec<bool>, Vec<dynamazo_merge::Used>)>,
+}
+
 #[derive(Default)]
 struct State {
+    session: Option<Session>,
     doc: Option<Arc<Doc>>,
     preview: Option<Cached>,
     full: Option<Cached>,
@@ -173,6 +240,7 @@ pub fn spawn(wake: impl Fn() + Send + 'static) -> (Sender<Job>, Receiver<Done>) 
 fn run(st: &mut State, jobs: Vec<Job>) -> Vec<Done> {
     let mut out = Vec::new();
     let mut open = None;
+    let mut merge_preview = None;
     let mut exports = Vec::new();
     let mut preview = None;
     let (mut tile, mut loupe) = (None, None);
@@ -186,6 +254,30 @@ fn run(st: &mut State, jobs: Vec<Job>) -> Vec<Done> {
                 loupe = None;
             }
             Job::Export { set, path } => exports.push((set, path)),
+            Job::Gather { paths, step } => {
+                merge_preview = None;
+                out.push(gather(st, &paths, step));
+            }
+            Job::MergePreview {
+                gen,
+                opt,
+                keep,
+                look,
+            } => merge_preview = Some((gen, opt, keep, look)),
+            Job::Create { opt, keep } => {
+                if let Some(d) = create(st, &opt, &keep, &mut out) {
+                    open = None;
+                    preview = None;
+                    tile = None;
+                    loupe = None;
+                    st.preview = None;
+                    st.full = None;
+                    st.doc = Some(d);
+                }
+            }
+            Job::Find(dir) => {
+                out.push(Done::Found(find_series(&dir).map_err(|e| format!("{e:#}"))))
+            }
             Job::Preview { gen, set } => preview = Some((gen, set)),
             Job::Region {
                 gen,
@@ -202,8 +294,14 @@ fn run(st: &mut State, jobs: Vec<Job>) -> Vec<Done> {
             }
         }
     }
+    if let Some((gen, opt, keep, look)) = merge_preview {
+        out.push(merge_preview_job(st, gen, &opt, &keep, look));
+    }
     if let Some(paths) = open {
+        // The merge window's series stays for "Back to merge".
+        let session = st.session.take();
         *st = State::default();
+        st.session = session;
         match open_doc(paths) {
             Ok(doc) => {
                 let original = Rgb::of(&doc.preview_original);
@@ -268,6 +366,183 @@ fn run(st: &mut State, jobs: Vec<Job>) -> Vec<Done> {
     out
 }
 
+fn exposure_text(s: &dynamazo_merge::Shot) -> String {
+    let i = &s.info;
+    let time = match i.time {
+        Some(t) if t > 0.0 && t < 0.5 => format!("1/{:.0} s", 1.0 / t),
+        Some(t) => format!("{t} s"),
+        None => "?".into(),
+    };
+    let f = i
+        .f_number
+        .filter(|f| *f > 1.0)
+        .map_or(String::new(), |f| format!("  f/{f}"));
+    let iso = i.iso.map_or(String::new(), |v| format!("  ISO {v}"));
+    format!("{time}{f}{iso}")
+}
+
+fn gather(st: &mut State, paths: &[PathBuf], step: Option<f64>) -> Done {
+    st.session = None;
+    let series = match step {
+        Some(s) => Series::open_with_step(paths, s),
+        None => Series::open(paths, None),
+    };
+    let fail = |e: anyhow::Error, needs_step| Done::GatherFailed {
+        message: format!("{e:#}"),
+        needs_step,
+    };
+    let series = match series {
+        Ok(s) => s,
+        Err(e) => {
+            let needs_step = format!("{e:#}").contains("does not say how it was exposed")
+                || format!("{e:#}").contains("have the same exposure");
+            return fail(e, needs_step && step.is_none());
+        }
+    };
+    let wb = match series.white_balance() {
+        Ok(w) => w,
+        Err(e) => return fail(e, false),
+    };
+    let mut frames = Vec::new();
+    let mut rows = Vec::new();
+    for (i, s) in series.shots.iter().enumerate() {
+        match series.frame(i, wb) {
+            Ok(f) => {
+                let small = f.shrink(PREVIEW_EDGE);
+                drop(f);
+                rows.push(ShotRow {
+                    name: name(&s.path),
+                    ev: s.ev,
+                    exposure: exposure_text(s),
+                    thumb: Rgb::of(&small.image.downscale_to(THUMB_EDGE)),
+                });
+                frames.push(small);
+            }
+            Err(e) => return fail(e, false),
+        }
+    }
+    let done = Done::Gathered {
+        rows,
+        reference: series.reference,
+        warnings: series.warnings.clone(),
+    };
+    st.session = Some(Session {
+        series,
+        frames,
+        placed: None,
+    });
+    done
+}
+
+/// The chosen photos as a series, and for each of its photos the index in the whole series.
+fn chosen(s: &Session, keep: &[bool]) -> anyhow::Result<(Series, Vec<usize>)> {
+    let sub = s.series.select(keep)?;
+    let index = sub
+        .shots
+        .iter()
+        .map(|c| {
+            s.series
+                .shots
+                .iter()
+                .position(|o| o.path == c.path)
+                .unwrap()
+        })
+        .collect();
+    Ok((sub, index))
+}
+
+fn merge_preview_job(
+    st: &mut State,
+    gen: u64,
+    opt: &MergeOptions,
+    keep: &[bool],
+    look: f32,
+) -> Done {
+    let t = Instant::now();
+    let Some(s) = &mut st.session else {
+        return Done::MergeFailed("no series".into());
+    };
+    let mut run = || -> anyhow::Result<Done> {
+        let (sub, index) = chosen(s, keep)?;
+        let known = s
+            .placed
+            .as_ref()
+            .filter(|(k, _)| opt.align && k == keep)
+            .map(|(_, u)| u.as_slice());
+        let frames = &s.frames;
+        let m = sub.merge_placed(opt, |i| Ok(frames[index[i]].clone()), known)?;
+        if opt.align {
+            s.placed = Some((keep.to_vec(), m.used.clone()));
+        }
+        let set = Develop {
+            exposure: look / dynamazo_core::settings::EXPOSURE_EV * 100.0,
+            ..Develop::default()
+        };
+        let (img, _) = dynamazo_core::develop(&m.image, Source::Scene, &set);
+        let mut uses = vec![Use::default(); s.frames.len()];
+        for (u, &k) in m.used.iter().zip(&index) {
+            uses[k] = Use {
+                included: u.included,
+                fine: u.fine,
+                moved: u.moved,
+            };
+        }
+        let mut warnings = sub.warnings.clone();
+        warnings.extend(m.warnings);
+        Ok(Done::MergePreview {
+            gen,
+            image: Rgb::of(&img),
+            uses,
+            warnings,
+            ms: t.elapsed().as_secs_f32() * 1000.0,
+        })
+    };
+    run().unwrap_or_else(|e| Done::MergeFailed(format!("{e:#}")))
+}
+
+/// The full merge; on success the picture is sent as opened and returned.
+fn create(
+    st: &mut State,
+    opt: &MergeOptions,
+    keep: &[bool],
+    out: &mut Vec<Done>,
+) -> Option<Arc<Doc>> {
+    let s = st.session.as_ref()?;
+    // The editor's split of the last picture is not needed any more.
+    st.preview = None;
+    st.full = None;
+    st.doc = None;
+    let run = || -> anyhow::Result<Arc<Doc>> {
+        let (sub, _) = chosen(s, keep)?;
+        let m = sub.merge(opt)?;
+        let mut warnings = sub.warnings.clone();
+        warnings.extend(m.warnings);
+        let paths: Vec<PathBuf> = sub.shots.iter().map(|x| x.path.clone()).collect();
+        let title = format!("{} (+{})", name(&paths[0]), paths.len() - 1);
+        Ok(new_doc(
+            title,
+            paths,
+            m.image,
+            m.reference,
+            Source::Scene,
+            warnings,
+        ))
+    };
+    match run() {
+        Ok(doc) => {
+            out.push(Done::Opened {
+                doc: doc.clone(),
+                original: Rgb::of(&doc.preview_original),
+            });
+            Some(doc)
+        }
+        Err(e) => {
+            out.push(Done::MergeFailed(format!("{e:#}")));
+            None
+        }
+    }
+}
+
 fn crop(img: &ImageF32, r: Region) -> ImageF32 {
     let mut out = ImageF32::new(r.w, r.h);
     for y in 0..r.h as usize {
@@ -293,10 +568,21 @@ fn open_doc(paths: Vec<PathBuf>) -> Result<Arc<Doc>> {
         let title = format!("{} (+{})", name(&paths[0]), paths.len() - 1);
         (m.image, m.reference, Source::Scene, warnings, title)
     };
+    Ok(new_doc(title, paths, scene, original, source, warnings))
+}
+
+fn new_doc(
+    name: String,
+    paths: Vec<PathBuf>,
+    scene: ImageF32,
+    original: ImageF32,
+    source: Source,
+    warnings: Vec<String>,
+) -> Arc<Doc> {
     let preview = scene.downscale_to(PREVIEW_EDGE);
     let preview_original = original.downscale_to(PREVIEW_EDGE);
-    Ok(Arc::new(Doc {
-        name: title,
+    Arc::new(Doc {
+        name,
         paths,
         source,
         scene,
@@ -304,7 +590,7 @@ fn open_doc(paths: Vec<PathBuf>) -> Result<Arc<Doc>> {
         preview,
         preview_original,
         warnings,
-    }))
+    })
 }
 
 #[cfg(test)]

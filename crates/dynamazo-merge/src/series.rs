@@ -1,6 +1,6 @@
 //! Opening and checking an exposure series.
 
-use crate::merge::{merge_frames, Merged};
+use crate::merge::{merge_placed, Merged, Used};
 use crate::{Frame, MergeOptions};
 use anyhow::{bail, Context, Result};
 use azo_core::color::linear_to_srgb;
@@ -67,12 +67,16 @@ pub fn shot_info(path: &Path) -> Result<ShotInfo> {
 }
 
 /// "YYYY:MM:DD HH:MM:SS" → seconds on a continuous scale.
-fn seconds(date: &str) -> Option<i64> {
+pub(crate) fn seconds(date: &str) -> Option<i64> {
     let n: Vec<i64> = date
         .split([':', ' ', '-', 'T'])
         .map_while(|p| p.parse().ok())
         .collect();
     let [y, m, d, h, min, s]: [i64; 6] = n.get(..6)?.try_into().ok()?;
+    // Cameras without a set clock write zeros.
+    if y == 0 || m == 0 || d == 0 {
+        return None;
+    }
     // Days from the civil calendar (March-based year).
     let (y, m) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
     let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + d;
@@ -184,35 +188,56 @@ impl Series {
         })
     }
 
+    /// White balance of the reference photo, used for the whole series (none for developed photos).
+    pub fn white_balance(&self) -> Result<[f32; 3]> {
+        let path = &self.shots[self.reference].path;
+        Ok(if is_raw(path) {
+            RawShot::open(path)?.white_balance()
+        } else {
+            [1.0; 3]
+        })
+    }
+
+    /// Develops photo `i` of the series with white balance `wb`.
+    pub fn frame(&self, i: usize, wb: [f32; 3]) -> Result<Frame> {
+        let path = &self.shots[i].path;
+        if !is_raw(path) {
+            return load_developed(path, self.shots[i].info.orientation);
+        }
+        let d = RawShot::open(path)?
+            .develop(wb)
+            .with_context(|| format!("cannot use {}", path.display()))?;
+        Ok(Frame {
+            image: d.image,
+            level: d.level,
+            raw: true,
+        })
+    }
+
     /// Develops and merges the series.
     pub fn merge(&self, opt: &MergeOptions) -> Result<Merged> {
-        let path = &self.shots[self.reference].path;
-        let mut first = if is_raw(path) {
-            Some(RawShot::open(path)?)
-        } else {
-            None
-        };
-        // The whole series uses the white balance of the reference photo.
-        let wb = first.as_ref().map_or([1.0; 3], |r| r.white_balance());
+        let wb = self.white_balance()?;
+        self.merge_with(opt, |i| self.frame(i, wb))
+    }
+
+    /// Merges photos that `load` gives, for example smaller versions for a quick preview.
+    pub fn merge_with(
+        &self,
+        opt: &MergeOptions,
+        load: impl FnMut(usize) -> Result<Frame>,
+    ) -> Result<Merged> {
+        self.merge_placed(opt, load, None)
+    }
+
+    /// [`Series::merge_with`] that reuses the photo positions of an earlier merge (`Merged::used`).
+    pub fn merge_placed(
+        &self,
+        opt: &MergeOptions,
+        load: impl FnMut(usize) -> Result<Frame>,
+        known: Option<&[Used]>,
+    ) -> Result<Merged> {
         let exposures: Vec<f64> = self.shots.iter().map(|s| s.ev.exp2()).collect();
-        let mut merged = merge_frames(&exposures, self.reference, opt, |i| {
-            let path = &self.shots[i].path;
-            if !is_raw(path) {
-                return load_developed(path, self.shots[i].info.orientation);
-            }
-            let raw = match first.take() {
-                Some(r) if i == self.reference => r,
-                _ => RawShot::open(path)?,
-            };
-            let d = raw
-                .develop(wb)
-                .with_context(|| format!("cannot use {}", path.display()))?;
-            Ok(Frame {
-                image: d.image,
-                level: d.level,
-                raw: true,
-            })
-        })?;
+        let mut merged = merge_placed(&exposures, self.reference, opt, load, known)?;
         for (s, u) in self.shots.iter().zip(&merged.used) {
             if !u.included {
                 merged.warnings.push(format!(
@@ -222,6 +247,33 @@ impl Series {
             }
         }
         Ok(merged)
+    }
+
+    /// The series without the photos whose `keep` is false. Exposures stay as they are; the reference is chosen
+    /// again.
+    pub fn select(&self, keep: &[bool]) -> Result<Series> {
+        let chosen: Vec<&Shot> = self
+            .shots
+            .iter()
+            .zip(keep)
+            .filter(|(_, k)| **k)
+            .map(|(s, _)| s)
+            .collect();
+        let paths: Vec<PathBuf> = chosen.iter().map(|s| s.path.clone()).collect();
+        let infos = chosen.iter().map(|s| s.info.clone()).collect();
+        let evs: Vec<f64> = chosen.iter().map(|s| s.ev).collect();
+        Self::build(&paths, infos, Some(&evs))
+    }
+
+    /// Exposures from a fixed step, for photos that do not say how they were exposed. Sorted by file name,
+    /// darkest first.
+    pub fn open_with_step(paths: &[PathBuf], step: f64) -> Result<Self> {
+        let mut sorted = paths.to_vec();
+        sorted.sort();
+        let keep = without_twins(&sorted);
+        let sorted: Vec<PathBuf> = keep.iter().map(|&i| sorted[i].clone()).collect();
+        let evs: Vec<f64> = (0..sorted.len()).map(|i| i as f64 * step).collect();
+        Self::open(&sorted, Some(&evs))
     }
 }
 
@@ -236,7 +288,7 @@ pub fn open_single(path: &Path) -> Result<(ImageF32, bool)> {
 }
 
 /// Indices of the photos without developed versions of RAW files that are there too.
-fn without_twins(paths: &[PathBuf]) -> Vec<usize> {
+pub(crate) fn without_twins(paths: &[PathBuf]) -> Vec<usize> {
     let raws: Vec<PathBuf> = paths
         .iter()
         .filter(|p| is_raw(p))

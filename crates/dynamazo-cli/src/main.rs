@@ -28,6 +28,8 @@ enum Cmd {
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
+    /// List the probable exposure series in a folder
+    Find { dir: PathBuf },
     /// Merge 2 to 9 photos of one scene
     Merge {
         #[arg(required = true)]
@@ -73,6 +75,27 @@ enum Cmd {
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Info { files } => files.iter().try_for_each(|f| info(f)),
+        Cmd::Find { dir } => {
+            let t = Instant::now();
+            let found = dynamazo_merge::find::find_series(&dir)?;
+            for f in &found {
+                let names: Vec<String> = f.paths.iter().map(|p| name(p)).collect();
+                println!(
+                    "{} | {} photos, {:+.1} to {:+.1} EV | {}",
+                    f.date,
+                    f.paths.len(),
+                    f.range.0,
+                    f.range.1,
+                    names.join(" ")
+                );
+            }
+            println!(
+                "{} series in {:.1} s",
+                found.len(),
+                t.elapsed().as_secs_f32()
+            );
+            Ok(())
+        }
         Cmd::Merge {
             files,
             out,

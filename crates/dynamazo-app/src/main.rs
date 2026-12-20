@@ -5,6 +5,7 @@
 
 mod app;
 mod i18n;
+mod merge;
 mod panel;
 mod prefs;
 mod worker;

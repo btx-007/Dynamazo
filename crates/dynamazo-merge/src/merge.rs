@@ -137,6 +137,8 @@ struct Merger<'a, L: FnMut(usize) -> Result<Frame>> {
     pyramid: Vec<GrayF32>,
     /// Coarse alignment per photo, once known.
     coarse: Vec<Option<(Rigid, bool)>>,
+    /// Positions from an earlier merge of the same photos.
+    known: Option<&'a [Used]>,
 }
 
 fn open_share(f: &Frame) -> f32 {
@@ -174,16 +176,23 @@ impl<L: FnMut(usize) -> Result<Frame>> Merger<'_, L> {
                 (rf, Transform::identity())
             } else {
                 loaded = self.load(i)?;
-                let mut r = Rigid::default();
-                if opt.align {
-                    let p = pyramid(gray(&loaded.image));
-                    let (rigid, found) = self.place(i, &loaded, &p);
-                    if !found {
+                if let (Some(k), true) = (self.known, opt.align) {
+                    if !k[i].included {
                         continue;
                     }
-                    r = rigid;
+                    (&loaded, k[i].transform)
+                } else {
+                    let mut r = Rigid::default();
+                    if opt.align {
+                        let p = pyramid(gray(&loaded.image));
+                        let (rigid, found) = self.place(i, &loaded, &p);
+                        if !found {
+                            continue;
+                        }
+                        r = rigid;
+                    }
+                    (&loaded, Transform::from_rigid(&r, self.size.0 as f64 / 2.0))
                 }
-                (&loaded, Transform::from_rigid(&r, self.size.0 as f64 / 2.0))
             };
             for (k, &(x, y)) in places.iter().enumerate() {
                 let p = spot(
@@ -203,9 +212,23 @@ pub fn merge_frames(
     exposures: &[f64],
     reference: usize,
     opt: &MergeOptions,
+    load: impl FnMut(usize) -> Result<Frame>,
+) -> Result<Merged> {
+    merge_placed(exposures, reference, opt, load, None)
+}
+
+/// [`merge_frames`] that takes the positions of the photos from an earlier merge of the same photos at the same
+/// size (`known`, one per photo), so that alignment is not done again. A quick preview uses it while only
+/// ghost or fringe settings change.
+pub fn merge_placed(
+    exposures: &[f64],
+    reference: usize,
+    opt: &MergeOptions,
     mut load: impl FnMut(usize) -> Result<Frame>,
+    known: Option<&[Used]>,
 ) -> Result<Merged> {
     let opt = &opt.clamped();
+    let known = known.filter(|k| k.len() == exposures.len());
     let rf = load(reference)?;
     let (w, h) = (rf.image.w as usize, rf.image.h as usize);
     let mut m = Merger {
@@ -214,12 +237,13 @@ pub fn merge_frames(
         reference,
         size: (w, h),
         open: open_share(&rf),
-        pyramid: if opt.align {
+        pyramid: if opt.align && known.is_none() {
             pyramid(gray(&rf.image))
         } else {
             Vec::new()
         },
         coarse: vec![None; exposures.len()],
+        known,
     };
     let curve = m.curve(&rf, opt)?;
     // The reference as it was developed, for showing.
@@ -227,11 +251,11 @@ pub fn merge_frames(
     let mut rf = rf;
     if let Some(c) = &curve {
         c.apply(&mut rf.image);
-        if opt.align {
+        if opt.align && known.is_none() {
             m.pyramid = pyramid(gray(&rf.image));
         }
     }
-    let rf_layers = opt.align.then(|| Layers::new(&m.pyramid, &rf, 1.0));
+    let rf_layers = (opt.align && known.is_none()).then(|| Layers::new(&m.pyramid, &rf, 1.0));
     let scale = opt.color_scale();
     let shown_raw = match (shown, scale == [1.0; 3]) {
         (Some(s), _) => Some(s),
@@ -290,7 +314,13 @@ pub fn merge_frames(
             c.apply(&mut f.image);
         }
         let u = &mut used[i];
-        if let Some(rl) = &rf_layers {
+        if let (Some(k), true) = (known, opt.align) {
+            if !k[i].included {
+                u.included = false;
+                continue;
+            }
+            (u.transform, u.fine) = (k[i].transform, k[i].fine);
+        } else if let Some(rl) = &rf_layers {
             let p = pyramid(gray(&f.image));
             let (rigid, found) = m.place(i, &f, &p);
             if !found {
@@ -408,6 +438,24 @@ mod tests {
             level,
             raw: true,
         }
+    }
+
+    #[test]
+    fn known_positions_give_the_same_merge() {
+        let moves = [(6, -4), (0, 0), (-9, 5)];
+        let shot = |i: usize| {
+            Ok(shoot(
+                [0.25, 1.0, 4.0][i],
+                moves[i].0,
+                moves[i].1,
+                i as u32 * 10,
+            ))
+        };
+        let opt = MergeOptions::default();
+        let a = merge_frames(&[0.25, 1.0, 4.0], 1, &opt, shot).unwrap();
+        let b = merge_placed(&[0.25, 1.0, 4.0], 1, &opt, shot, Some(&a.used)).unwrap();
+        assert_eq!((a.image.w, a.image.h), (b.image.w, b.image.h));
+        assert_eq!(a.image.data, b.image.data);
     }
 
     #[test]
