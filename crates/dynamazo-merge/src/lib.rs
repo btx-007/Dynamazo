@@ -2,11 +2,19 @@
 //!
 //! * [`series`]: opens the photos, works out their exposures, sorts them and collects warnings.
 //! * [`align`]: finds shift and rotation between two photos of different brightness.
+//! * [`refine`]: improves that below one pixel, including tilt; [`warp`] moves the photo.
+//! * [`response`]: measures the tone curve of developed photos.
+//! * [`ghost`]: finds things that moved.
 //! * [`merge`]: combines the photos into linear scene light (1.0 = white of the reference photo).
 
 pub mod align;
+pub mod ghost;
 pub mod merge;
+pub mod refine;
+pub mod response;
 pub mod series;
+pub mod settings;
+pub mod warp;
 
 use azo_core::image::ImageF32;
 
@@ -20,6 +28,7 @@ pub struct Frame {
     pub raw: bool,
 }
 
-pub use align::Transform;
-pub use merge::{merge_frames, MergeOptions, Merged};
+pub use merge::{merge_frames, Merged};
 pub use series::{Series, Shot};
+pub use settings::MergeOptions;
+pub use warp::Transform;

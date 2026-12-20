@@ -19,5 +19,27 @@ Where the code differs from the first design, or a constant was chosen by lookin
 - **No aperture in the file** (manual lenses): accepted when it is missing in the whole series.
 - Photo data comes from the files through `kamadak-exif` in `dynamazo-merge`; the shared crates are unchanged.
 
+- **Open:** now and then a single coloured dot of about 2 px remains in a smooth, bright sky. Searching for weak pixels
+  in single photos is no cure: it mostly finds real details such as grass tips against the sky.
+
+## Alignment
+- The coarse step finds shift and rotation; `refine.rs` then fits eight values (shift, rotation, tilt) at up to 2600 px and
+  reaches about a third of a pixel. It is kept only if the photos then agree at least as well as before.
+- A result within 0.12 px of a whole-pixel shift is rounded to it, so tripod series are never softened by resampling.
+- Things at very different distances cannot all line up when the camera itself moved; ghost removal hides part of that.
+
+## Ghosts
+- The limit is the larger of 0.25 EV and 2.5 times the normal difference at that brightness, **measured from the series**
+  instead of a fixed noise formula. Certainty is reached at twice the limit. A lower strength raises the limit.
+- Each pixel is compared with the range of its neighbours, which forgives tiny shifts of edges.
+- The reference decides; where it is clipped, the nearest darker photo that fits takes over.
+- The mask is widened by 12 px with a soft rim; 6 px left thin outlines around moving leaves.
+- Nearly clipped pixels are judged too, but only for being too bright.
+
+## Developed photos (JPEG)
+- The camera's tone curve is measured from the series when it spans at least 1 EV (the first design said 2; series with
+  2.6 EV in total worked well). It is described as a smooth deviation from sRGB with 64 points.
+- When RAW and JPEG of the same shot are given, only the RAW is used.
+
 ## Tone compression (first version, phase 3 replaces it)
 - One edge-preserving base layer, 4 % of the short side, edge strength 0.15 EV², target range 7.5 EV.

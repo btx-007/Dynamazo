@@ -3,11 +3,15 @@
 //! Every photo says `scene = value / exposure`. Long exposures are cleaner, so photos count in proportion to
 //! their exposure, fading out before the sensor clips. Photos are loaded one at a time to save memory.
 
-use crate::align::{align, gray, pyramid, Transform};
-use crate::Frame;
+use crate::align::{align, gray, pyramid, Rigid};
+use crate::ghost::Judge;
+use crate::refine::{refine, Layers};
+use crate::response::{Curve, Spot, MIN_RANGE};
+use crate::warp::{covers, warp, Transform};
+use crate::{Frame, MergeOptions};
 use anyhow::{bail, Result};
-use azo_core::color::luma709;
-use azo_core::image::ImageF32;
+use azo_core::color::{linear_to_srgb, luma709};
+use azo_core::image::{GrayF32, ImageF32};
 use azo_core::math::smooth;
 use rayon::prelude::*;
 
@@ -15,26 +19,21 @@ use rayon::prelude::*;
 const FADE: (f32, f32) = (0.80, 0.95);
 /// Developed photos are not trusted near black, where their tone curve crushes values *(tune)*.
 const DARK_FADE: (f32, f32) = (0.02, 0.10);
+/// The reference photo always counts this much, so that no pixel is ever without a value.
+const REST: f32 = 1e-4;
 /// The exposure measured from the pictures replaces the one in the file up to this difference, in EV.
 const MAX_CORRECTION: f64 = 0.35;
-
-#[derive(Clone, Copy, Debug)]
-pub struct MergeOptions {
-    pub align: bool,
-}
-
-impl Default for MergeOptions {
-    fn default() -> Self {
-        Self { align: true }
-    }
-}
 
 /// How one photo was used.
 #[derive(Clone, Debug)]
 pub struct Used {
     pub transform: Transform,
+    /// False when the fine alignment found nothing better than the coarse one.
+    pub fine: bool,
     /// Exposure relative to the reference, as measured.
     pub exposure: f64,
+    /// Share of the picture where something had moved.
+    pub moved: f32,
     /// False when the photo could not be aligned and was left out.
     pub included: bool,
 }
@@ -50,89 +49,29 @@ pub struct Merged {
 
 /// Weight of a pixel before the exposure factor.
 #[inline]
-fn trust(level: u8, raw: bool, darkest: bool) -> f32 {
+fn trust(level: u8, raw: bool) -> f32 {
     let v = level as f32 / 255.0;
-    let mut t = 1.0;
-    if !darkest {
-        t -= smooth(FADE.0, FADE.1, v);
-    }
-    if !raw {
+    let t = 1.0 - smooth(FADE.0, FADE.1, v);
+    if raw {
+        t
+    } else {
         // Never quite 0: a pixel that is black in every photo still needs a value.
-        t *= smooth(DARK_FADE.0, DARK_FADE.1, v).max(1e-4);
+        t * smooth(DARK_FADE.0, DARK_FADE.1, v).max(1e-4)
     }
-    t
 }
 
-#[inline]
-fn cubic(t: f32) -> [f32; 4] {
-    let (a, b) = (t * t, t * t * t);
-    [
-        0.5 * (-b + 2.0 * a - t),
-        0.5 * (3.0 * b - 5.0 * a + 2.0),
-        0.5 * (-3.0 * b + 4.0 * a + t),
-        0.5 * (b - a),
-    ]
-}
-
-/// The photo at a fractional position: smooth interpolation limited to the neighbouring values.
-#[inline]
-fn sample(f: &Frame, x: f32, y: f32) -> Option<([f32; 3], u8)> {
-    let (w, h) = (f.image.w as isize, f.image.h as isize);
-    if x < 0.0 || y < 0.0 || x > (w - 1) as f32 || y > (h - 1) as f32 {
-        return None;
-    }
-    let (fx, fy) = (x.floor(), y.floor());
-    let (tx, ty) = (x - fx, y - fy);
-    let (ix, iy) = (fx as isize, fy as isize);
-    let at =
-        |dx: isize, dy: isize| ((iy + dy).clamp(0, h - 1) * w + (ix + dx).clamp(0, w - 1)) as usize;
-    if tx == 0.0 && ty == 0.0 {
-        let i = at(0, 0);
-        return Some((f.image.data[i], f.level[i]));
-    }
-    let (kx, ky) = (cubic(tx), cubic(ty));
-    let mut p = [0f32; 3];
-    for (j, wy) in ky.iter().enumerate() {
-        for (i, wx) in kx.iter().enumerate() {
-            let s = f.image.data[at(i as isize - 1, j as isize - 1)];
-            for c in 0..3 {
-                p[c] += s[c] * wx * wy;
-            }
-        }
-    }
-    let near = [at(0, 0), at(1, 0), at(0, 1), at(1, 1)];
-    for (c, v) in p.iter_mut().enumerate() {
-        let n = near.map(|i| f.image.data[i][c]);
-        let lo = n.iter().copied().fold(f32::MAX, f32::min);
-        let hi = n.iter().copied().fold(f32::MIN, f32::max);
-        *v = v.clamp(lo, hi);
-    }
-    let level = near.iter().map(|&i| f.level[i]).max().unwrap_or(0);
-    Some((p, level))
-}
-
-fn centre(img: &ImageF32) -> (f32, f32) {
-    (img.w as f32 / 2.0 - 0.5, img.h as f32 / 2.0 - 0.5)
-}
-
-/// Brightness ratio between a photo and the reference, measured where both are well exposed.
-fn measure(reference: &Frame, f: &Frame, t: &Transform, nominal: f64) -> f64 {
-    let (w, h) = (reference.image.w as usize, reference.image.h as usize);
-    let (cx, cy) = centre(&reference.image);
+/// Brightness ratio between an aligned photo and the reference, measured where both are well exposed.
+fn measure(reference: &Frame, f: &Frame, nominal: f64) -> f64 {
     let ok = |l: u8| (13..=195).contains(&l);
-    let step = ((w * h / 400_000) as f64).sqrt().max(1.0) as usize;
-    let mut r: Vec<f64> = (0..h)
+    // An odd step does not stay in the same columns.
+    let step = (f.level.len() / 400_000).max(1) | 1;
+    let mut r: Vec<f64> = (0..f.level.len())
         .into_par_iter()
         .step_by(step)
-        .flat_map_iter(|y| {
-            (0..w).step_by(step).filter_map(move |x| {
-                let i = y * w + x;
-                let (sx, sy) = t.map(x as f32, y as f32, cx, cy);
-                let (p, l) = sample(f, sx, sy)?;
-                let (a, b) = (luma709(p), luma709(reference.image.data[i]));
-                (ok(l) && ok(reference.level[i]) && a > 0.0 && b > 0.0)
-                    .then(|| (a as f64 / b as f64).log2())
-            })
+        .filter_map(|i| {
+            let (a, b) = (luma709(f.image.data[i]), luma709(reference.image.data[i]));
+            (ok(f.level[i]) && ok(reference.level[i]) && a > 0.0 && b > 0.0)
+                .then(|| (a as f64 / b as f64).log2())
         })
         .collect();
     if r.len() < 1000 {
@@ -147,76 +86,238 @@ fn measure(reference: &Frame, f: &Frame, t: &Transform, nominal: f64) -> f64 {
     }
 }
 
+/// Evenly spread places where the reference photo is smooth.
+fn flat_places(img: &ImageF32) -> Vec<(usize, usize)> {
+    let (w, h) = (img.w as usize, img.h as usize);
+    let cell = (w.min(h) / 50).max(8);
+    let rough = |x: usize, y: usize| {
+        let v = [(0, 0), (2, 0), (0, 2), (4, 2), (2, 4), (4, 4)]
+            .map(|(i, j)| linear_to_srgb(img.data[(y + j - 2) * w + x + i - 2][1]));
+        v.iter().copied().fold(f32::MIN, f32::max) - v.iter().copied().fold(f32::MAX, f32::min)
+    };
+    (cell..h.saturating_sub(2 * cell))
+        .step_by(cell)
+        .flat_map(|y| {
+            (cell..w.saturating_sub(2 * cell))
+                .step_by(cell)
+                .map(move |x| (x, y))
+        })
+        .filter_map(|(x, y)| {
+            (0..16)
+                .map(|k| (x + k % 4 * cell / 4, y + k / 4 * cell / 4))
+                .min_by(|a, b| rough(a.0, a.1).total_cmp(&rough(b.0, b.1)))
+        })
+        .collect()
+}
+
+/// Encoded mean colour around a position; NaN outside the photo.
+fn spot(img: &ImageF32, (x, y): (f64, f64)) -> [f32; 3] {
+    let (w, h) = (img.w as usize, img.h as usize);
+    let (x, y) = (x.round(), y.round());
+    if x < 2.0 || y < 2.0 || x > w as f64 - 3.0 || y > h as f64 - 3.0 {
+        return [f32::NAN; 3];
+    }
+    let mut s = [0f32; 3];
+    for j in 0..5 {
+        for i in 0..5 {
+            let p = img.data[(y as usize + j - 2) * w + x as usize + i - 2];
+            (0..3).for_each(|c| s[c] += linear_to_srgb(p[c].clamp(0.0, 1.0)) / 25.0);
+        }
+    }
+    s
+}
+
+struct Merger<'a, L: FnMut(usize) -> Result<Frame>> {
+    load: L,
+    exposures: &'a [f64],
+    reference: usize,
+    size: (usize, usize),
+    /// Share of unclipped pixels and grey pyramid of the reference, for the coarse alignment.
+    open: f32,
+    pyramid: Vec<GrayF32>,
+    /// Coarse alignment per photo, once known.
+    coarse: Vec<Option<(Rigid, bool)>>,
+}
+
+fn open_share(f: &Frame) -> f32 {
+    f.level.iter().filter(|&&l| l < 245).count() as f32 / f.level.len() as f32
+}
+
+impl<L: FnMut(usize) -> Result<Frame>> Merger<'_, L> {
+    fn load(&mut self, i: usize) -> Result<Frame> {
+        let f = (self.load)(i)?;
+        if (f.image.w as usize, f.image.h as usize) != self.size {
+            bail!("the photos of a series must all have the same size");
+        }
+        Ok(f)
+    }
+
+    /// Coarse position of photo `i`; `p` is its grey pyramid.
+    fn place(&mut self, i: usize, f: &Frame, p: &[GrayF32]) -> (Rigid, bool) {
+        *self.coarse[i].get_or_insert_with(|| {
+            let a = align(&self.pyramid, p, self.open.min(open_share(f)));
+            (a.transform, a.found)
+        })
+    }
+
+    /// The tone curve of developed photos, measured from the series.
+    fn curve(&mut self, rf: &Frame, opt: &MergeOptions) -> Result<Option<Curve>> {
+        let ev: Vec<f64> = self.exposures.iter().map(|e| e.log2()).collect();
+        if rf.raw || ev[ev.len() - 1] - ev[0] < MIN_RANGE {
+            return Ok(None);
+        }
+        let places = flat_places(&rf.image);
+        let mut spots: Vec<Spot> = vec![vec![f32::NAN; ev.len()]; places.len() * 3];
+        for (i, _) in ev.iter().enumerate() {
+            let loaded;
+            let (f, t) = if i == self.reference {
+                (rf, Transform::identity())
+            } else {
+                loaded = self.load(i)?;
+                let mut r = Rigid::default();
+                if opt.align {
+                    let p = pyramid(gray(&loaded.image));
+                    let (rigid, found) = self.place(i, &loaded, &p);
+                    if !found {
+                        continue;
+                    }
+                    r = rigid;
+                }
+                (&loaded, Transform::from_rigid(&r, self.size.0 as f64 / 2.0))
+            };
+            for (k, &(x, y)) in places.iter().enumerate() {
+                let p = spot(
+                    &f.image,
+                    t.map(x as f64, y as f64, self.size.0, self.size.1),
+                );
+                (0..3).for_each(|c| spots[k * 3 + c][i] = p[c]);
+            }
+        }
+        Ok(Curve::measure(&spots, &ev))
+    }
+}
+
 /// Merges photos given from dark to bright. `exposures` are relative to the reference photo; `load(i)`
-/// delivers photo `i` and is called for the reference first.
+/// delivers photo `i` and is called for the reference first. Developed photos may be loaded twice.
 pub fn merge_frames(
     exposures: &[f64],
     reference: usize,
     opt: &MergeOptions,
     mut load: impl FnMut(usize) -> Result<Frame>,
 ) -> Result<Merged> {
+    let opt = &opt.clamped();
     let rf = load(reference)?;
     let (w, h) = (rf.image.w as usize, rf.image.h as usize);
-    let (cx, cy) = centre(&rf.image);
-    let open =
-        |f: &Frame| f.level.iter().filter(|&&l| l < 245).count() as f32 / f.level.len() as f32;
-    let (rf_open, rf_pyramid) = if opt.align {
-        (open(&rf), pyramid(gray(&rf.image)))
-    } else {
-        (1.0, Vec::new())
+    let mut m = Merger {
+        load,
+        exposures,
+        reference,
+        size: (w, h),
+        open: open_share(&rf),
+        pyramid: if opt.align {
+            pyramid(gray(&rf.image))
+        } else {
+            Vec::new()
+        },
+        coarse: vec![None; exposures.len()],
     };
+    let curve = m.curve(&rf, opt)?;
+    // The reference as it was developed, for showing.
+    let shown = curve.as_ref().map(|_| rf.image.clone());
+    let mut rf = rf;
+    if let Some(c) = &curve {
+        c.apply(&mut rf.image);
+        if opt.align {
+            m.pyramid = pyramid(gray(&rf.image));
+        }
+    }
+    let rf_layers = opt.align.then(|| Layers::new(&m.pyramid, &rf, 1.0));
+    let scale = opt.color_scale();
+    let shown_raw = match (shown, scale == [1.0; 3]) {
+        (Some(s), _) => Some(s),
+        (None, true) => None,
+        (None, false) => Some(rf.image.clone()),
+    };
+    let rf = warp(rf, &Transform::identity(), scale);
+    let mut judge = opt.ghosts.then(|| Judge::new(&rf));
 
+    let blank = |e: f64| Used {
+        transform: Transform::identity(),
+        fine: true,
+        exposure: e,
+        moved: 0.0,
+        included: true,
+    };
+    let mut used: Vec<Used> = exposures.iter().map(|&e| blank(e)).collect();
+    let mut warnings = Vec::new();
     // Sum of value · trust (RGB) and of exposure · trust.
     let mut acc = vec![[0f32; 4]; w * h];
-    let mut used = Vec::with_capacity(exposures.len());
-    let mut warnings = Vec::new();
-    for (i, &nominal) in exposures.iter().enumerate() {
-        let loaded;
-        let f = if i == reference {
-            &rf
-        } else {
-            loaded = load(i)?;
-            &loaded
-        };
-        if (f.image.w as usize, f.image.h as usize) != (w, h) {
-            bail!("the photos of a series must all have the same size");
-        }
-        let mut u = Used {
-            transform: Transform::default(),
-            exposure: nominal,
-            included: true,
-        };
-        if i != reference {
-            if opt.align {
-                let a = align(&rf_pyramid, &pyramid(gray(&f.image)), rf_open.min(open(f)));
-                u.transform = a.transform;
-                if !a.found {
-                    u.included = false;
-                    used.push(u);
-                    continue;
-                }
-            }
-            u.exposure = measure(&rf, f, &u.transform, nominal);
-        }
-        let (t, e) = (u.transform, u.exposure as f32);
-        let darkest = used.iter().all(|u: &Used| !u.included);
-        acc.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-            for (x, a) in row.iter_mut().enumerate() {
-                let (mut sx, mut sy) = t.map(x as f32, y as f32, cx, cy);
-                if t.angle == 0.0 {
-                    // Pure shifts stay whole pixels in spite of rounding.
-                    (sx, sy) = (sx.round(), sy.round());
-                }
-                if let Some((p, l)) = sample(f, sx, sy) {
-                    let k = trust(l, f.raw, darkest);
-                    a[0] += k * p[0];
-                    a[1] += k * p[1];
-                    a[2] += k * p[2];
-                    a[3] += k * e;
-                }
+    let add = |acc: &mut [[f32; 4]], f: &Frame, e: f32, weight: &(dyn Fn(usize) -> f32 + Sync)| {
+        acc.par_iter_mut().enumerate().for_each(|(i, a)| {
+            let p = f.image.data[i];
+            let k = weight(i);
+            if k > 0.0 && !p[0].is_nan() {
+                (0..3).for_each(|c| a[c] += k * p[c]);
+                a[3] += k * e;
             }
         });
-        used.push(u);
+    };
+    add(&mut acc, &rf, 1.0, &|i| {
+        trust(rf.level[i], rf.raw).max(REST)
+    });
+
+    // From the reference to darker photos, so that clipped areas are judged by the closest one; then the brighter.
+    let order = (0..reference).rev().chain(reference + 1..exposures.len());
+    let mut darkest: Option<(Frame, Option<GrayF32>, f32)> = None;
+    let mut dark_done = false;
+    let finish_dark = |acc: &mut [[f32; 4]], d: Option<(Frame, Option<GrayF32>, f32)>| {
+        // Where everything is clipped the darkest photo is the best there is: it does not fade out.
+        let rest = |f: &Frame, i: usize| smooth(FADE.0, FADE.1, f.level[i] as f32 / 255.0);
+        match &d {
+            Some((f, g, e)) => add(acc, f, *e, &|i| {
+                rest(f, i) * g.as_ref().map_or(1.0, |g| 1.0 - g.data[i])
+            }),
+            None => add(acc, &rf, 1.0, &|i| rest(&rf, i)),
+        }
+    };
+    for i in order {
+        if i > reference && !dark_done {
+            finish_dark(&mut acc, darkest.take());
+            dark_done = true;
+        }
+        let mut f = m.load(i)?;
+        if let Some(c) = &curve {
+            c.apply(&mut f.image);
+        }
+        let u = &mut used[i];
+        if let Some(rl) = &rf_layers {
+            let p = pyramid(gray(&f.image));
+            let (rigid, found) = m.place(i, &f, &p);
+            if !found {
+                u.included = false;
+                continue;
+            }
+            let start = Transform::from_rigid(&rigid, w as f64 / 2.0);
+            (u.transform, u.fine) = refine(rl, &Layers::new(&p, &f, exposures[i]), start, w, h);
+            u.transform = u.transform.snapped(w, h);
+        }
+        let f = warp(f, &u.transform, scale);
+        u.exposure = measure(&rf, &f, exposures[i]);
+        let e = u.exposure as f32;
+        let ghost = judge.as_mut().map(|j| {
+            let (g, share) = j.check(&f, e, opt.ghost_strength / 100.0);
+            u.moved = share;
+            g
+        });
+        add(&mut acc, &f, e, &|i| {
+            trust(f.level[i], f.raw) * ghost.as_ref().map_or(1.0, |g| 1.0 - g.data[i])
+        });
+        if i < reference {
+            darkest = Some((f, ghost, e));
+        }
+    }
+    if !dark_done {
+        finish_dark(&mut acc, darkest);
     }
     if used.iter().filter(|u| u.included).count() < 2 {
         bail!(
@@ -229,6 +330,7 @@ pub fn merge_frames(
             "more than a fifth of the picture is lost because the photos overlap badly".into(),
         );
     }
+    let shown = shown_raw.as_ref().unwrap_or(&rf.image);
     let mut image = ImageF32::new(cw as u32, ch as u32);
     let mut refc = ImageF32::new(cw as u32, ch as u32);
     image
@@ -238,7 +340,7 @@ pub fn merge_frames(
         .enumerate()
         .for_each(|(y, (out, r))| {
             let o = (y0 + y) * w + x0;
-            r.copy_from_slice(&rf.image.data[o..o + cw]);
+            r.copy_from_slice(&shown.data[o..o + cw]);
             for (p, a) in out.iter_mut().zip(&acc[o..o + cw]) {
                 let d = a[3].max(1e-12);
                 *p = [a[0] / d, a[1] / d, a[2] / d];
@@ -254,26 +356,24 @@ pub fn merge_frames(
 
 /// Rectangle (left, top, width, height) that all photos cover.
 fn common_area(w: usize, h: usize, used: &[Used]) -> (usize, usize, usize, usize) {
-    let (cx, cy) = (w as f32 / 2.0 - 0.5, h as f32 / 2.0 - 0.5);
     // Column and row limits, both inclusive. A shrinking rectangle only has to be checked at its corners.
-    let mut ex = [0.0f32, w as f32 - 1.0];
-    let mut ey = [0.0f32, h as f32 - 1.0];
-    let outside = |v: f32, n: usize| v < -0.01 || v > n as f32 - 0.99;
+    let mut ex = [0.0f64, w as f64 - 1.0];
+    let mut ey = [0.0f64, h as f64 - 1.0];
     loop {
         let before = (ex, ey);
         for u in used.iter().filter(|u| u.included) {
             for (i, j) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                let (sx, sy) = u.transform.map(ex[i], ey[j], cx, cy);
-                if outside(sx, w) {
-                    ex[i] += 1.0 - 2.0 * i as f32;
+                let (sx, sy) = u.transform.map(ex[i], ey[j], w, h);
+                if !covers(sx, w) {
+                    ex[i] += 1.0 - 2.0 * i as f64;
                 }
-                if outside(sy, h) {
-                    ey[j] += 1.0 - 2.0 * j as f32;
+                if !covers(sy, h) {
+                    ey[j] += 1.0 - 2.0 * j as f64;
                 }
             }
         }
         if (ex, ey) == before || ex[1] - ex[0] < 16.0 || ey[1] - ey[0] < 16.0 {
-            let size = |e: [f32; 2]| (e[1] - e[0]).max(0.0) as usize + 1;
+            let size = |e: [f64; 2]| (e[1] - e[0]).max(0.0) as usize + 1;
             return (ex[0] as usize, ey[0] as usize, size(ex), size(ey));
         }
     }
@@ -359,7 +459,10 @@ mod tests {
             (s / n as f64).sqrt()
         };
         let e = [0.25f32, 1.0, 4.0];
-        let opt = MergeOptions { align: false };
+        let opt = MergeOptions {
+            align: false,
+            ..Default::default()
+        };
         let m = merge_frames(&e.map(f64::from), 1, &opt, |i| {
             Ok(shoot(e[i], 0, 0, i as u32 * 10))
         })
@@ -399,7 +502,102 @@ mod tests {
             level: vec![0; w as usize * 40],
             raw: true,
         };
-        let opt = MergeOptions { align: false };
+        let opt = MergeOptions {
+            align: false,
+            ..Default::default()
+        };
         assert!(merge_frames(&[1.0, 2.0], 0, &opt, |i| Ok(mk(40 + i as u32))).is_err());
+    }
+
+    /// Draws a grey square of the given scene brightness into a photo.
+    fn put(f: &mut Frame, x0: usize, y0: usize, v: f32) {
+        for y in y0..y0 + 60 {
+            for x in x0..x0 + 60 {
+                let p = v.min(1.0);
+                f.image.data[y * W + x] = [p; 3];
+                f.level[y * W + x] = (p * 255.0) as u8;
+            }
+        }
+    }
+
+    #[test]
+    fn a_moving_object_appears_once() {
+        let e = [0.25f32, 1.0, 4.0];
+        let at = [(100, 100), (300, 250), (500, 400)];
+        let run = |ghosts: bool| {
+            let opt = MergeOptions {
+                ghosts,
+                ..Default::default()
+            };
+            merge_frames(&e.map(f64::from), 1, &opt, |i| {
+                let mut f = shoot(e[i], 0, 0, i as u32 * 10);
+                // Mid grey; also where the reference photo is clipped or dark, the scene must win.
+                put(&mut f, at[i].0, at[i].1, 0.2 * e[i]);
+                Ok(f)
+            })
+            .unwrap()
+        };
+        let wrong = |m: &Merged, (x0, y0): (usize, usize), tol: f32| {
+            let bad = (0..3600).filter(|k| {
+                let (x, y) = (x0 + k % 60, y0 + k / 60);
+                let s = scene(x as f32, y as f32)[1];
+                let r = m.image.data[y * W + x][1] / s;
+                s > 0.01 && r.log2().abs() > tol
+            });
+            bad.count() as f32 / 3600.0
+        };
+        let (on, off) = (run(true), run(false));
+        // The dark photo counts too little to show where the others see well.
+        assert!(wrong(&off, at[2], 0.4) > 0.2, "the test shows no ghost");
+        assert!(wrong(&on, at[2], 0.4) < 0.01);
+        // A trace may stay in narrow strips that are clipped in the reference photo.
+        assert!(wrong(&on, at[0], 0.5) < 0.04);
+        // The object stays where the reference photo saw it.
+        let v = on.image.data[280 * W + 330][1];
+        assert!((v / 0.2 - 1.0).abs() < 0.05, "{v}");
+    }
+
+    #[test]
+    fn a_still_scene_has_no_ghosts() {
+        let e = [0.25f32, 1.0, 4.0];
+        let m = merge_frames(&e.map(f64::from), 1, &MergeOptions::default(), |i| {
+            Ok(shoot(e[i], 0, 0, i as u32 * 10))
+        })
+        .unwrap();
+        assert!(m.used.iter().all(|u| u.moved < 0.002), "{:?}", m.used);
+    }
+
+    #[test]
+    fn developed_photos_give_the_same_light_as_raw() {
+        let e = [0.25f32, 1.0, 4.0];
+        let ev = e.map(f64::from);
+        let opt = MergeOptions::default();
+        let raw = merge_frames(&ev, 1, &opt, |i| Ok(shoot(e[i], 0, 0, i as u32 * 10))).unwrap();
+        // A camera with a contrast curve and 8 bits.
+        let jpeg = merge_frames(&ev, 1, &opt, |i| {
+            let mut f = shoot(e[i], 0, 0, i as u32 * 10);
+            for (p, l) in f.image.data.iter_mut().zip(&mut f.level) {
+                let z = p.map(|v| {
+                    let z = linear_to_srgb(v.clamp(0.0, 1.0));
+                    let s = 0.5 * z + 0.5 * z * z * (3.0 - 2.0 * z);
+                    (s * 255.0).round() / 255.0
+                });
+                *l = (z.iter().copied().fold(0.0, f32::max) * 255.0) as u8;
+                *p = z.map(azo_core::color::srgb_to_linear);
+            }
+            f.raw = false;
+            Ok(f)
+        })
+        .unwrap();
+        let mut d: Vec<f32> = (0..W * H)
+            .map(|i| (raw.image.data[i][1], jpeg.image.data[i][1]))
+            .filter(|(a, _)| (0.01..3.0).contains(a))
+            .map(|(a, b)| (a.max(1e-6) / b.max(1e-6)).log2())
+            .collect();
+        d.sort_unstable_by(f32::total_cmp);
+        let q = |p: f32| d[(d.len() as f32 * p) as usize];
+        // A common factor does not matter, the tone mapping takes its own measure.
+        let span = q(0.95) - q(0.05);
+        assert!(span < 0.35, "{span} EV");
     }
 }

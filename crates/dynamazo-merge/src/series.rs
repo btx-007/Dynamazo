@@ -1,7 +1,7 @@
 //! Opening and checking an exposure series.
 
-use crate::merge::{merge_frames, MergeOptions, Merged};
-use crate::Frame;
+use crate::merge::{merge_frames, Merged};
+use crate::{Frame, MergeOptions};
 use anyhow::{bail, Context, Result};
 use azo_core::color::linear_to_srgb;
 use dynamazo_raw::{is_raw, orient, read_info, RawShot, ShotInfo};
@@ -81,7 +81,18 @@ fn seconds(date: &str) -> Option<i64> {
 impl Series {
     /// Opens the photos of one series. `evs` (one per photo, same order as `paths`) replaces the exposures
     /// stored in the files.
+    /// Of RAW and JPEG versions of the same shot only the RAW is used.
     pub fn open(paths: &[PathBuf], evs: Option<&[f64]>) -> Result<Self> {
+        let keep = without_twins(paths);
+        let evs = evs.map(|e| match e.len() == paths.len() {
+            true => keep.iter().map(|&i| e[i]).collect::<Vec<_>>(),
+            false => e.to_vec(),
+        });
+        let (paths, evs): (Vec<_>, _) = (
+            keep.iter().map(|&i| paths[i].clone()).collect(),
+            evs.as_deref(),
+        );
+        let paths = &paths[..];
         let infos = paths
             .iter()
             .map(|p| shot_info(p))
@@ -213,6 +224,18 @@ impl Series {
     }
 }
 
+/// Indices of the photos without developed versions of RAW files that are there too.
+fn without_twins(paths: &[PathBuf]) -> Vec<usize> {
+    let raws: Vec<PathBuf> = paths
+        .iter()
+        .filter(|p| is_raw(p))
+        .map(|p| p.with_extension(""))
+        .collect();
+    (0..paths.len())
+        .filter(|&i| is_raw(&paths[i]) || !raws.contains(&paths[i].with_extension("")))
+        .collect()
+}
+
 pub fn name(p: &Path) -> String {
     p.file_name()
         .unwrap_or_default()
@@ -265,6 +288,13 @@ mod tests {
         // Two photos: the darker one is the reference.
         let s = Series::build(&paths(2), vec![info(0.04, d), info(0.01, d)], None).unwrap();
         assert_eq!((s.reference, name(&s.shots[0].path)), (0, "1.jpg".into()));
+    }
+
+    #[test]
+    fn raw_wins_over_its_jpeg() {
+        let p = ["a/1.rw2", "a/1.jpg", "a/2.JPG", "a/2.RW2", "a/3.jpg"].map(PathBuf::from);
+        assert_eq!(without_twins(&p), [0, 3, 4]);
+        assert_eq!(without_twins(&p[1..3]), [0, 1]);
     }
 
     #[test]

@@ -14,14 +14,14 @@ const MAX_ERROR: f32 = 0.2;
 
 /// Where a pixel of the reference photo lies in the other photo: rotation about the centre, then shift.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Transform {
+pub struct Rigid {
     pub dx: f32,
     pub dy: f32,
     /// Radians.
     pub angle: f32,
 }
 
-impl Transform {
+impl Rigid {
     /// Reference position → position in the other photo; `(cx, cy)` is the picture centre.
     #[inline]
     pub fn map(&self, x: f32, y: f32, cx: f32, cy: f32) -> (f32, f32) {
@@ -32,7 +32,7 @@ impl Transform {
 }
 
 pub struct Alignment {
-    pub transform: Transform,
+    pub transform: Rigid,
     /// Share of disagreeing pixels, 0..1.
     pub error: f32,
     /// False when nothing trustworthy was found (the transform is then zero).
@@ -83,7 +83,7 @@ fn split(g: &GrayF32, rank: f32) -> Vec<i8> {
 }
 
 /// Share of disagreeing pixels, looking at every `step`-th row.
-fn mismatch(a: &[i8], b: &[i8], w: usize, h: usize, t: &Transform, step: usize) -> f32 {
+fn mismatch(a: &[i8], b: &[i8], w: usize, h: usize, t: &Rigid, step: usize) -> f32 {
     let (cx, cy) = (w as f32 / 2.0 - 0.5, h as f32 / 2.0 - 0.5);
     let (s, c) = t.angle.sin_cos();
     let (bad, all) = (0..h)
@@ -117,21 +117,21 @@ struct Matcher<'a> {
 }
 
 impl Matcher<'_> {
-    fn cost(&self, l: usize, t: &Transform) -> f32 {
+    fn cost(&self, l: usize, t: &Rigid) -> f32 {
         let (w, h) = (self.a[l].w as usize, self.a[l].h as usize);
         let m = &self.maps[l];
         mismatch(&m.0, &m.1, w, h, t, (h / 1000).max(1))
     }
 
     /// Best transform, starting from the given angles (radians) at the coarsest size.
-    fn search(&self, angles: &[f32]) -> (f32, Transform) {
+    fn search(&self, angles: &[f32]) -> (f32, Rigid) {
         let top = self.a.len() - 1;
         let reach = (self.a[top].w.max(self.a[top].h) as f32 * 0.06).round() as i32;
-        let mut best = (f32::MAX, Transform::default());
+        let mut best = (f32::MAX, Rigid::default());
         for &angle in angles {
             for dy in -reach..=reach {
                 for dx in -reach..=reach {
-                    let t = Transform {
+                    let t = Rigid {
                         dx: dx as f32,
                         dy: dy as f32,
                         angle,
@@ -160,7 +160,7 @@ impl Matcher<'_> {
                 let mut next = (e, t);
                 for &r in turns {
                     for (dx, dy) in (0..9).map(|i| (i % 3 - 1, i / 3 - 1)) {
-                        let c = Transform {
+                        let c = Rigid {
                             dx: t.dx + dx as f32,
                             dy: t.dy + dy as f32,
                             angle: t.angle + r * turn,
@@ -185,7 +185,7 @@ impl Matcher<'_> {
 /// Finds how `b` lies relative to `a`. `open` is the share of pixels that are unclipped in both photos.
 pub fn align(a: &[GrayF32], b: &[GrayF32], open: f32) -> Alignment {
     let none = |error| Alignment {
-        transform: Transform::default(),
+        transform: Rigid::default(),
         error,
         found: false,
     };
@@ -210,10 +210,10 @@ pub fn align(a: &[GrayF32], b: &[GrayF32], open: f32) -> Alignment {
     if best.0 > MAX_ERROR {
         return none(best.0);
     }
-    let still = m.cost(0, &Transform::default());
+    let still = m.cost(0, &Rigid::default());
     Alignment {
         transform: if still <= best.0 {
-            Transform::default()
+            Rigid::default()
         } else {
             best.1
         },
@@ -240,12 +240,12 @@ pub(crate) mod tests {
         let (w, h) = (900usize, 640usize);
         let (cx, cy) = (w as f32 / 2.0 - 0.5, h as f32 / 2.0 - 0.5);
         for (dx, dy, deg) in [(13.0, -7.0, 0.0), (-21.0, 16.0, 1.2f32), (0.0, 0.0, 0.0)] {
-            let want = Transform {
+            let want = Rigid {
                 dx,
                 dy,
                 angle: deg.to_radians(),
             };
-            let mk = |gain: f32, t: Transform| {
+            let mk = |gain: f32, t: Rigid| {
                 let (s, c) = t.angle.sin_cos();
                 // `scene` in reference coordinates: undo the transform.
                 let data = (0..w * h)
@@ -261,7 +261,7 @@ pub(crate) mod tests {
                     data,
                 }
             };
-            let (a, b) = (mk(1.0, Transform::default()), mk(4.0, want));
+            let (a, b) = (mk(1.0, Rigid::default()), mk(4.0, want));
             let open = b.data.iter().filter(|&&v| v < 1.0).count() as f32 / b.data.len() as f32;
             let r = align(&pyramid(a), &pyramid(b), open);
             assert!(r.found);
@@ -283,6 +283,6 @@ pub(crate) mod tests {
         };
         let r = align(&pyramid(mk(0.0)), &pyramid(mk(5000.0)), 1.0);
         assert!(!r.found, "{}", r.error);
-        assert_eq!(r.transform, Transform::default());
+        assert_eq!(r.transform, Rigid::default());
     }
 }
