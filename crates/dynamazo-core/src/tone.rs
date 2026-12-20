@@ -1,24 +1,44 @@
-//! Tone compression: the scene is split into a smooth base and fine detail; only the base is compressed.
+//! Scene light → picture.
+//!
+//! Brightness is handled in EV. Edge-preserving filters split it into a smooth base and three sizes of detail.
+//! One curve compresses the base and carries the tonality sliders; details are added back with their own
+//! strength. A display curve with toe and shoulder ends the chain. Colours follow the brightness.
 
+use crate::settings::{Depth, Detail, Develop, Drama, EXPOSURE_EV};
 use alloc::vec::Vec;
 use azo_core::blur::{guided_filter, radius_px};
-use azo_core::color::luma709;
+use azo_core::color::{linear_to_oklab, luma709, oklab_to_linear};
 use azo_core::image::{GrayF32, ImageF32};
-use azo_core::math::{clamp01, expf, powf};
+use azo_core::math::{clamp01, expf, powf, smooth, sqrtf};
 use azo_core::par;
 
-/// Tone Compression slider.
-pub const COMPRESSION_RANGE: (f32, f32) = (-100.0, 100.0);
 /// Smallest light value that is told apart from black.
 const FLOOR: f32 = 1.0 / 4096.0;
-/// Size of the base layer's neighbourhood, % of the short side *(tune)*.
-const RADIUS: f32 = 4.0;
-/// Edges stronger than about the square root of this many EV stay in the base *(tune)*.
+/// Sizes of fine, medium and large details, % of the short side *(tune)*.
+const RADII: [f32; 3] = [0.4, 2.0, 8.0];
+/// Edges stronger than about the square root of this many EV² stay in the base *(tune)*.
 const EDGE: f32 = 0.15;
 /// Brightness range of the base that fits a picture, in EV *(tune)*.
-const TARGET: f32 = 7.5;
-/// Colourfulness follows brightness changes with this strength *(tune)*.
-const COLOR: f32 = 0.9;
+const TARGET: f32 = 6.2;
+/// Middle grey of the picture.
+const GREY: f32 = 0.18;
+/// log2 brightness a well exposed middle exposure has on average *(tune)*.
+const USUAL_KEY: f32 = -3.3;
+/// How far unusually dark or bright scenes are moved to middle grey *(tune)*.
+const ADAPT: f32 = 0.65;
+/// Contrast of the display curve for scene light. The second value is the most it may rise to so that pictures
+/// without bright tones still reach white *(tune)*.
+const CONTRAST: (f32, f32) = (1.3, 1.55);
+/// Brightness the brightest base tone gets at least; the rest up to white is for small highlights *(tune)*.
+const TOP: f32 = 0.8;
+/// Colourfulness of scene light before the contrast correction *(tune)*.
+const COLOR: f32 = 1.1;
+/// Colourfulness follows the overall contrast with this exponent *(tune)*.
+const COLOR_FOLLOW: f32 = 0.4;
+/// Extra strength of details levels off at these many EV, which keeps rims off edges *(tune)*.
+const DETAIL_LIMIT: [f32; 3] = [0.5, 0.5, 0.6];
+/// Extra detail fades out towards this log2 brightness, where noise lives *(tune)*.
+const NOISE: (f32, f32) = (-11.0, -8.0);
 
 fn log2(v: f32) -> f32 {
     libm::log2f(v)
@@ -27,79 +47,350 @@ fn exp2(v: f32) -> f32 {
     expf(v * core::f32::consts::LN_2)
 }
 
-/// Values measured once on the whole picture.
+/// What the numbers in the image mean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// Light of the scene, from RAW files or a merge. It needs a display curve.
+    Scene,
+    /// A finished photo. It stays as it is unless a setting asks for a change.
+    Photo,
+}
+
+/// Measured once on the whole picture.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SceneStats {
-    /// Average brightness (log mean).
-    pub key: f32,
-    /// Darkest and brightest base tones in EV around `key`.
+    /// log2 brightness that becomes middle grey.
+    pub anchor: f32,
+    /// Darkest and brightest base tones in EV around the anchor.
     pub low: f32,
     pub high: f32,
+}
+
+/// The picture split into base and details. Depends on the scene, Temperature and Tint only, so an editor can
+/// keep it while other sliders move.
+pub struct Layers {
+    /// log2 brightness.
+    x: GrayF32,
+    /// `x` smoothed at the three sizes; the last one is the base.
+    smooth: [GrayF32; 3],
+    pub stats: SceneStats,
+    source: Source,
+    gains: [f32; 3],
+}
+
+/// Channel factors for Temperature (+ warmer) and Tint (+ magenta); grey keeps its brightness.
+fn white_balance(s: &Develop) -> [f32; 3] {
+    if s.temperature == 0.0 && s.tint == 0.0 {
+        return [1.0; 3];
+    }
+    let (t, m) = (s.temperature / 100.0, s.tint / 100.0);
+    let g = [exp2(0.4 * t), exp2(-0.3 * m), exp2(-0.5 * t)];
+    let l = luma709(g);
+    g.map(|v| v / l)
 }
 
 fn percentile(sorted: &[f32], p: f32) -> f32 {
     sorted[((sorted.len() - 1) as f32 * p) as usize]
 }
 
-/// Scene light → linear picture values 0..1. `compression` is the slider value.
-pub fn compress(scene: &ImageF32, compression: f32) -> (ImageF32, SceneStats) {
-    let mut x = GrayF32::new(scene.w, scene.h);
-    par::for_each_chunk_mut(&mut x.data, |start, chunk| {
-        for (v, p) in chunk.iter_mut().zip(&scene.data[start..]) {
-            *v = log2(luma709(*p).max(0.0) + FLOOR);
+impl Layers {
+    /// `stats` from the full picture may be given for a smaller preview.
+    pub fn new(scene: &ImageF32, source: Source, set: &Develop, stats: Option<SceneStats>) -> Self {
+        let gains = white_balance(&set.clamped());
+        let mut x = GrayF32::new(scene.w, scene.h);
+        par::for_each_chunk_mut(&mut x.data, |start, chunk| {
+            for (v, p) in chunk.iter_mut().zip(&scene.data[start..]) {
+                let l = luma709([p[0] * gains[0], p[1] * gains[1], p[2] * gains[2]]);
+                *v = log2(l.max(0.0) + FLOOR);
+            }
+        });
+        let smooth = RADII.map(|r| {
+            let r = radius_px(r, scene.w, scene.h).max(1.0) as usize;
+            guided_filter(&x, &x, r, EDGE)
+        });
+        let stats = stats.unwrap_or_else(|| measure(&x, &smooth[2], source));
+        Self {
+            x,
+            smooth,
+            stats,
+            source,
+            gains,
         }
-    });
-    let step = (scene.data.len() / 200_000).max(1);
+    }
+}
+
+fn measure(x: &GrayF32, base: &GrayF32, source: Source) -> SceneStats {
+    let step = (x.data.len() / 200_000).max(1) | 1;
     let sorted = |g: &GrayF32| {
         let mut s: Vec<f32> = g.data.iter().step_by(step).copied().collect();
         s.sort_unstable_by(f32::total_cmp);
         s
     };
-    let s = sorted(&x);
-    let cut = s.len() / 100;
-    let mid = &s[cut..s.len() - cut];
-    let key = mid.iter().sum::<f32>() / mid.len() as f32;
-
-    let r = radius_px(RADIUS, scene.w, scene.h).max(1.0) as usize;
-    let base = guided_filter(&x, &x, r, EDGE);
-    let b = sorted(&base);
-    let stats = SceneStats {
-        key: exp2(key),
-        low: percentile(&b, 0.005) - key,
-        high: percentile(&b, 0.995) - key,
+    let anchor = match source {
+        Source::Photo => log2(GREY + FLOOR),
+        Source::Scene => {
+            let s = sorted(x);
+            let cut = s.len() / 100;
+            let mid = &s[cut..s.len() - cut];
+            let key = mid.iter().sum::<f32>() / mid.len() as f32;
+            USUAL_KEY + ADAPT * (key - USUAL_KEY)
+        }
     };
-    let fit = (TARGET / (stats.high - stats.low).max(1e-3)).min(1.0);
-    let slider = compression.clamp(COMPRESSION_RANGE.0, COMPRESSION_RANGE.1);
-    let c = powf(fit, 1.0 + slider / 100.0);
-    // Highlights roll off towards white, which the brightest base tone reaches.
-    let white = 0.18 * exp2(c * stats.high.max(2.5));
+    let b = sorted(base);
+    SceneStats {
+        anchor,
+        low: percentile(&b, 0.005) - anchor,
+        high: percentile(&b, 0.995) - anchor,
+    }
+}
 
+/// Numbers behind the three method menus, already scaled by Method Strength.
+struct Method {
+    /// Share of the compression that spares details.
+    local: f32,
+    /// Extra strength of fine, medium and large details.
+    extra: [f32; 3],
+    /// Contrast of the middle tones.
+    mid: f32,
+    /// Change of the shadows in EV.
+    shadow: f32,
+}
+
+impl Method {
+    fn new(s: &Develop) -> Self {
+        let k = s.method_strength / 50.0;
+        // Local share, and extra strength of large structures *(tune)*.
+        let (local, large) = match s.depth {
+            Depth::Off => (0.0, -0.2),
+            Depth::Subtle => (0.35, 0.0),
+            Depth::Normal => (0.65, 0.25),
+            Depth::Strong => (1.0, 1.0),
+        };
+        // Factors for fine, medium and large details *(tune)*.
+        let detail: [f32; 3] = match s.detail {
+            Detail::Soft => [0.7, 0.75, 0.9],
+            Detail::Natural => [1.0, 1.0, 1.0],
+            Detail::Clear => [1.25, 1.35, 1.1],
+            Detail::Rich => [1.5, 1.75, 1.3],
+            Detail::Gritty => [2.1, 2.4, 1.5],
+        };
+        // Middle contrast, factor for large details, shadows in EV, factor for fine details *(tune)*.
+        let (mid, d3, shadow, d1) = match s.drama {
+            Drama::Flat => (-0.3, 0.7, 0.9, 1.0),
+            Drama::Natural => (0.0, 1.0, 0.0, 1.0),
+            Drama::Deep => (0.45, 1.3, -0.9, 1.0),
+            Drama::Moody => (0.1, 1.9, -1.8, 1.0),
+            Drama::Crisp => (0.55, 1.2, 0.3, 1.5),
+            Drama::Rough => (0.6, 2.0, -0.8, 2.2),
+        };
+        let t = s.structure / 100.0;
+        let structure = if t > 0.0 {
+            [0.9 * t, 0.9 * t, 0.2 * t]
+        } else {
+            [0.6 * t, 0.5 * t, 0.1 * t]
+        };
+        let m = [
+            detail[0] * d1,
+            detail[1] + 0.3 * large,
+            detail[2] * d3 + large,
+        ];
+        Self {
+            local: clamp01(local * k),
+            extra: core::array::from_fn(|i| ((m[i] - 1.0) * k + structure[i]).max(-1.0)),
+            mid: mid * k,
+            shadow: shadow * k,
+        }
+    }
+}
+
+/// Smallest slope of the curve. Keeps every tone apart from its neighbours, whatever the sliders say.
+const MIN_SLOPE: f32 = 0.05;
+const FROM: f32 = -16.0;
+const TO: f32 = 16.0;
+const STEPS: usize = 2048;
+
+/// Curve from EV around the anchor to EV around middle grey.
+struct Curve {
+    v: Vec<f32>,
+    /// Slope at middle grey.
+    slope: f32,
+}
+
+impl Curve {
+    fn new(s: &Develop, m: &Method, st: &SceneStats) -> Self {
+        let fit = (TARGET / (st.high - st.low).max(1e-3)).min(1.0);
+        let tc = s.tone_compression / 100.0;
+        // The second factor lets the slider work on pictures that fit anyway *(tune)*.
+        let c = if tc > 0.0 {
+            powf(fit, 1.0 + 0.5 * tc) * (1.0 - 0.3 * tc)
+        } else {
+            powf(fit, 1.0 + tc) * (1.0 - 0.15 * tc)
+        };
+        let [shadows, highlights, contrast, blacks, whites] =
+            [s.shadows, s.highlights, s.contrast, s.blacks, s.whites].map(|v| v / 100.0);
+        // 0 at `a`, 1 at the lower value `b`.
+        let down = |a: f32, b: f32, e: f32| 1.0 - smooth(b, a, e);
+        let f = |e: f32| {
+            let e = c * e;
+            // Contrast around middle grey that leaves the ends alone.
+            let mid = e * expf(-e * e / 9.0);
+            e + (m.mid + 0.6 * contrast) * mid
+                + m.shadow * down(0.0, -3.0, e)
+                + 1.6 * shadows * down(0.5, -3.0, e) * (1.0 - 0.6 * down(-5.0, -8.0, e))
+                + 1.6 * highlights * smooth(-0.5, 2.5, e)
+                + 2.5 * blacks * down(-2.0, -5.5, e)
+                + 1.2 * whites * smooth(1.0, 3.0, e)
+        };
+        let dx = (TO - FROM) / STEPS as f32;
+        let mut v: Vec<f32> = (0..=STEPS).map(|i| f(FROM + i as f32 * dx)).collect();
+        // From middle grey outwards, no step may be flatter than the minimum.
+        let mid = STEPS / 2;
+        for i in mid + 1..=STEPS {
+            v[i] = v[i].max(v[i - 1] + MIN_SLOPE * dx);
+        }
+        for i in (0..mid).rev() {
+            v[i] = v[i].min(v[i + 1] - MIN_SLOPE * dx);
+        }
+        let slope = (v[mid + 16] - v[mid - 16]) / (32.0 * dx);
+        Self { v, slope }
+    }
+
+    #[inline]
+    fn at(&self, e: f32) -> f32 {
+        let p = (e.clamp(FROM, TO) - FROM) * (STEPS as f32 / (TO - FROM));
+        let i = (p as usize).min(STEPS - 1);
+        self.v[i] + (self.v[i + 1] - self.v[i]) * (p - i as f32)
+    }
+}
+
+/// Last step: EV around middle grey → brightness 0..1.
+#[derive(Clone, Copy)]
+enum Display {
+    /// Toe and shoulder: `white · t^a / (t^a + k)`.
+    Film { a: f32, k: f32, white: f32 },
+    /// Straight, with a shoulder only if the brightest tones exceed white.
+    Straight { over: f32 },
+}
+
+/// Where the shoulder of [`Display::Straight`] begins.
+const KNEE: f32 = 0.6;
+
+impl Display {
+    /// `high` is where the curve puts the brightest base tone.
+    fn new(source: Source, high: f32) -> Self {
+        match source {
+            Source::Scene => {
+                // The brightest base tone reaches `TOP`, middle grey stays.
+                let a = (2.6 / high.max(0.1)).clamp(CONTRAST.0, CONTRAST.1);
+                let t = exp2(a * high).max(5.8);
+                let k = (TOP - GREY) * t / (GREY * t - TOP);
+                // Very bright tones must still be able to reach white.
+                let k = k.max((1.0 - GREY) / GREY);
+                Self::Film {
+                    a,
+                    k,
+                    white: GREY * (1.0 + k),
+                }
+            }
+            Source::Photo => {
+                let top = exp2(high) * (GREY + FLOOR) - FLOOR;
+                Self::Straight {
+                    over: ((top - KNEE) / (1.0 - KNEE)).max(1.0),
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn at(self, ev: f32) -> f32 {
+        let y = match self {
+            Self::Film { a, k, white } => {
+                let t = exp2(a * ev.min(40.0));
+                white * t / (t + k)
+            }
+            Self::Straight { over } => {
+                let y = exp2(ev.min(40.0)) * (GREY + FLOOR) - FLOOR;
+                let u = (y - KNEE) / (1.0 - KNEE);
+                if u <= 0.0 {
+                    y
+                } else {
+                    KNEE + (1.0 - KNEE) * u * (1.0 + u / (over * over)) / (1.0 + u)
+                }
+            }
+        };
+        clamp01(y)
+    }
+
+    /// Contrast at middle grey.
+    fn slope(self) -> f32 {
+        match self {
+            Self::Film { a, white, .. } => a * (1.0 - GREY / white),
+            Self::Straight { .. } => 1.0,
+        }
+    }
+}
+
+/// Approaches ±`limit` for large values; small ones stay.
+#[inline]
+fn soft(d: f32, limit: f32) -> f32 {
+    d / sqrtf(1.0 + (d / limit) * (d / limit))
+}
+
+/// Develops a picture; the result is linear, 0..1. `l` must belong to `scene` and the same white balance.
+pub fn render(scene: &ImageF32, l: &Layers, set: &Develop) -> ImageF32 {
+    let set = set.clamped();
+    let m = Method::new(&set);
+    let curve = Curve::new(&set, &m, &l.stats);
+    // White depends on the picture and the curve, not on Exposure, which would cancel itself otherwise.
+    let display = Display::new(l.source, curve.at(l.stats.high));
+    let shift = set.exposure / 100.0 * EXPOSURE_EV - l.stats.anchor;
+    let follow = powf(
+        (curve.slope * display.slope()).clamp(0.2, 2.0),
+        COLOR_FOLLOW,
+    );
+    let own = match l.source {
+        Source::Scene => COLOR,
+        Source::Photo => 1.0,
+    };
+    let color = (1.0 + set.saturation / 100.0) * own * follow;
+    let g = l.gains;
     let mut out = ImageF32::new(scene.w, scene.h);
     par::for_each_chunk_mut(&mut out.data, |start, chunk| {
         for (j, p) in chunk.iter_mut().enumerate() {
             let i = start + j;
-            let ev = c * (base.data[i] - key) + (x.data[i] - base.data[i]);
-            let t = 0.18 * exp2(ev);
-            *p = recolor(scene.data[i], shoulder(t, white));
+            let (x, b) = (l.x.data[i], l.smooth[2].data[i]);
+            let (s1, s2) = (l.smooth[0].data[i], l.smooth[1].data[i]);
+            let d = [x - s1, s1 - s2, s2 - b];
+            let all = x - b;
+            let mut ev = curve.at(b + (1.0 - m.local) * all + shift) + m.local * all;
+            let calm = smooth(NOISE.0, NOISE.1, b);
+            for c in 0..3 {
+                let k = if m.extra[c] > 0.0 { calm } else { 1.0 };
+                ev += m.extra[c] * k * soft(d[c], DETAIL_LIMIT[c]);
+            }
+            let s = scene.data[i];
+            *p = recolor(
+                [s[0] * g[0], s[1] * g[1], s[2] * g[2]],
+                display.at(ev),
+                color,
+            );
         }
     });
-    (out, stats)
-}
-
-/// Rolls off highlights: middle grey stays, `white` becomes 1.
-fn shoulder(t: f32, white: f32) -> f32 {
-    let f = |t: f32| t * (1.0 + t / (white * white)) / (1.0 + t);
-    // Lift so that 0.18 stays 0.18, fading out towards white.
-    let y = f(t);
-    let lift = 0.18 / f(0.18);
-    clamp01(y * (lift + (1.0 - lift) * clamp01(y)))
+    out
 }
 
 /// The colour of `src` at brightness `y`, brought into range by fading towards grey.
-fn recolor(src: [f32; 3], y: f32) -> [f32; 3] {
+#[inline]
+fn recolor(src: [f32; 3], y: f32, color: f32) -> [f32; 3] {
     let l = luma709(src).max(0.0);
-    let gain = y / (l + FLOOR) * COLOR;
-    let d = src.map(|v| (v - l) * gain);
+    let gain = (y + FLOOR) / (l + FLOOR);
+    let mut p = src.map(|v| v * gain);
+    if (color - 1.0).abs() > 0.005 {
+        let lab = linear_to_oklab(p.map(|v| v.max(0.0)));
+        p = oklab_to_linear([lab[0], lab[1] * color, lab[2] * color]);
+    }
+    let l = luma709(p);
+    let d = p.map(|v| v - l);
     let mut k = 1.0f32;
     for v in d {
         if y + v > 1.0 {
@@ -111,70 +402,12 @@ fn recolor(src: [f32; 3], y: f32) -> [f32; 3] {
     d.map(|v| clamp01(y + v * k))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Grey steps over `ev` EV from left to right.
-    fn steps(ev: f32) -> ImageF32 {
-        let mut img = ImageF32::new(480, 64);
-        for (i, p) in img.data.iter_mut().enumerate() {
-            let s = (i % 480 / 40) as f32 / 11.0;
-            *p = [exp2((s - 0.5) * ev); 3];
-        }
-        img
-    }
-
-    #[test]
-    fn wide_range_fits_and_keeps_its_order() {
-        for tc in [-100.0, 0.0, 100.0] {
-            let (out, st) = compress(&steps(14.0), tc);
-            assert!(st.high - st.low > 12.0);
-            let row: Vec<f32> = (0..12)
-                .map(|i| out.data[32 * 480 + i * 40 + 20][1])
-                .collect();
-            assert!(row.windows(2).all(|w| w[1] >= w[0]), "{tc}: {row:?}");
-            assert!(row[11] > 0.9 && row[0] < 0.1, "{tc}: {row:?}");
-        }
-    }
-
-    #[test]
-    fn more_compression_lifts_shadows() {
-        let dark = |tc| compress(&steps(14.0), tc).0.data[32 * 480 + 60][1];
-        assert!(dark(100.0) > dark(0.0) && dark(0.0) > dark(-100.0));
-    }
-
-    #[test]
-    fn middle_grey_and_white_stay_and_order_is_kept() {
-        assert!((shoulder(0.18, 4.0) - 0.18).abs() < 0.005);
-        assert!(shoulder(4.0, 4.0) > 0.99);
-        let mut last = 0.0;
-        for i in 0..500 {
-            let v = shoulder(i as f32 * 0.01, 4.0);
-            assert!(v >= last);
-            last = v;
-        }
-    }
-
-    #[test]
-    fn colours_stay_in_range_and_neutral_stays_neutral() {
-        for (src, y) in [
-            ([3.0, 0.1, -0.2], 0.9),
-            ([0.0, 0.0, 5.0], 0.5),
-            ([0.0; 3], 0.3),
-        ] {
-            assert!(recolor(src, y).iter().all(|v| (0.0..=1.0).contains(v)));
-        }
-        let g = recolor([2.0; 3], 0.4);
-        assert!((g[0] - g[2]).abs() < 1e-6 && (g[0] - 0.4).abs() < 1e-3);
-    }
-
-    #[test]
-    fn every_pixel_is_finite() {
-        let mut img = steps(14.0);
-        img.data[0] = [0.0; 3];
-        img.data[1] = [-0.1, 0.0, 1000.0];
-        let (out, _) = compress(&img, 100.0);
-        assert!(out.data.iter().flatten().all(|v| v.is_finite()));
-    }
+/// Splits and renders in one go.
+pub fn develop(scene: &ImageF32, source: Source, set: &Develop) -> (ImageF32, SceneStats) {
+    let l = Layers::new(scene, source, set, None);
+    (render(scene, &l, set), l.stats)
 }
+
+#[cfg(test)]
+#[path = "tone_tests.rs"]
+mod tests;

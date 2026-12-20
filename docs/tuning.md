@@ -41,5 +41,17 @@ Where the code differs from the first design, or a constant was chosen by lookin
   2.6 EV in total worked well). It is described as a smooth deviation from sRGB with 64 points.
 - When RAW and JPEG of the same shot are given, only the RAW is used.
 
-## Tone compression (first version, phase 3 replaces it)
-- One edge-preserving base layer, 4 % of the short side, edge strength 0.15 EV², target range 7.5 EV.
+## Tone mapping
+- **Two kinds of input.** Scene light (RAW, merges) gets automatic brightness and a display curve; a finished photo
+  (JPEG/TIFF opened alone) keeps its tones unless a setting changes them. The plan's "unchanged" rule applies to the second.
+- **Brightness:** the scene's average moves 65 % of the way to middle grey, so dusk stays darker than noon.
+- **Range** that fits: 6.2 EV of base (the plan said 7.5; skies turned white too early).
+- **Display curve** for scene light: contrast 1.3 at middle grey (up to 1.55 for low-contrast scenes so that white is
+  reached); the brightest base tone gets at least 80 % of white, the rest is left for small highlights.
+- **Tonality sliders and Drama work on the base**, inside the compression curve, not on the finished picture. That keeps
+  local detail. The curve is checked to rise everywhere, so tones never swap places.
+- **Depth** also strengthens large structures (Off weakens them), otherwise it barely showed on pictures that fit anyway.
+- **Tone Compression** also works on pictures that fit: +100 compresses by a further 30 %, -100 expands by 15 %.
+- Method tables were widened after contact sheets on three series; the plan's values were hard to tell apart.
+- Colour follows contrast with exponent 0.4 (plan: 0.6) and starts 10 % stronger for scene light.
+- Extra detail is soft-limited at 0.5 EV and fades out in the deepest shadows to keep noise down.

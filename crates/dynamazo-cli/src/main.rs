@@ -1,11 +1,13 @@
-//! Headless Dynamazo: inspect and merge exposure series.
+//! Headless Dynamazo: inspect, merge and develop photos.
+
+mod look;
 
 use anyhow::Result;
-use azo_core::image::ImageF32;
-use azo_io::SaveOptions;
 use clap::{Parser, Subcommand};
-use dynamazo_merge::series::{name, shot_info};
+use dynamazo_core::Source;
+use dynamazo_merge::series::{name, open_single, shot_info};
 use dynamazo_merge::{MergeOptions, Series};
+use look::Look;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -54,12 +56,17 @@ enum Cmd {
         /// Correct blue or yellow colour fringes, -100 to 100
         #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
         blue_yellow: f32,
-        /// Tone compression, -100 to 100
-        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
-        tone_compression: f32,
-        /// Make the saved pictures smaller (long side in pixels)
-        #[arg(long)]
-        size: Option<u32>,
+        #[command(flatten)]
+        look: Look,
+    },
+    /// Develop a single photo (RAW, JPEG, TIFF or PNG)
+    Apply {
+        file: PathBuf,
+        /// Result (.tif, .jpg or .png)
+        #[arg(short, long)]
+        out: PathBuf,
+        #[command(flatten)]
+        look: Look,
     },
 }
 
@@ -76,8 +83,7 @@ fn main() -> Result<()> {
             ghost_strength,
             red_cyan,
             blue_yellow,
-            tone_compression,
-            size,
+            look,
         } => {
             let t = Instant::now();
             let series = Series::open(&files, ev.as_deref())?;
@@ -102,24 +108,17 @@ fn main() -> Result<()> {
             for w in series.warnings.iter().chain(&m.warnings) {
                 println!("Warning: {w}");
             }
-            let merged = t.elapsed().as_secs_f32();
-            let (pic, st) = dynamazo_core::tone::compress(&m.image, tone_compression);
-            println!(
-                "{} × {} px, range {:.1} EV, merged in {merged:.1} s, tones in {:.1} s",
-                pic.w,
-                pic.h,
-                st.high - st.low,
-                t.elapsed().as_secs_f32() - merged
-            );
-            let save = |p: &Path, img: &ImageF32| {
-                let img = img.downscale_to(size.unwrap_or(u32::MAX));
-                azo_io::save(p, &img, SaveOptions::default())
-            };
-            save(&out, &pic)?;
+            println!("merged in {:.1} s", t.elapsed().as_secs_f32());
+            look.finish(&m.image, Source::Scene, &out)?;
             if let Some(p) = &reference_out {
-                save(p, &m.reference)?;
+                look.save(p, &m.reference)?;
             }
             Ok(())
+        }
+        Cmd::Apply { file, out, look } => {
+            let (img, raw) = open_single(&file)?;
+            let source = if raw { Source::Scene } else { Source::Photo };
+            look.finish(&img, source, &out)
         }
     }
 }

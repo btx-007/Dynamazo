@@ -4,11 +4,12 @@ Merges differently exposed photos of one scene into a single picture with the fu
 natural-looking image. Sister app of [Silverazo](https://github.com/btx-007/Silverazo) and
 [Colorazo](https://github.com/btx-007/Colorazo).
 
-**Status:** early development. The merge engine works from the command line; there is no window yet.
+**Status:** early development. The merge engine and tone mapping work from the command line; there is no window yet.
 
 ```
 dynamazo-cli info  P1.RW2 P2.RW2 P3.RW2
-dynamazo-cli merge P1.RW2 P2.RW2 P3.RW2 -o result.tif --tone-compression 30
+dynamazo-cli merge P1.RW2 P2.RW2 P3.RW2 -o result.tif --depth strong --detail clear
+dynamazo-cli apply photo.jpg -o result.jpg --shadows 30
 ```
 
 Reads camera RAW files (standard Bayer sensors), JPEG, TIFF and PNG. Building needs a recent Rust toolchain and a checkout of

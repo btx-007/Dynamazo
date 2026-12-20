@@ -4,6 +4,7 @@ use crate::merge::{merge_frames, Merged};
 use crate::{Frame, MergeOptions};
 use anyhow::{bail, Context, Result};
 use azo_core::color::linear_to_srgb;
+use azo_core::image::ImageF32;
 use dynamazo_raw::{is_raw, orient, read_info, RawShot, ShotInfo};
 use std::path::{Path, PathBuf};
 
@@ -222,6 +223,16 @@ impl Series {
         }
         Ok(merged)
     }
+}
+
+/// Opens one photo. The second value is true for RAW, whose numbers are scene light.
+pub fn open_single(path: &Path) -> Result<(ImageF32, bool)> {
+    if is_raw(path) {
+        let r = RawShot::open(path)?;
+        return Ok((r.develop(r.white_balance())?.image, true));
+    }
+    let f = load_developed(path, shot_info(path)?.orientation)?;
+    Ok((f.image, false))
 }
 
 /// Indices of the photos without developed versions of RAW files that are there too.
