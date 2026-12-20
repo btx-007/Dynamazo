@@ -1,0 +1,14 @@
+/target
+/dist
+/out
+*.pdf
+/.cargo/config.toml
+# Planning and agent notes stay on the developer's PC.
+/BUILD_PLAN.md
+/AGENTS.md
+/CLAUDE.md
+# Camera files are never committed.
+*.rw2
+*.RW2
+*.dng
+*.DNG

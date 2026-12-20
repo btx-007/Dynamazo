@@ -1,0 +1,19 @@
+[package]
+name = "dynamazo-cli"
+description = "Headless Dynamazo: inspect and merge exposure series"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "dynamazo-cli"
+path = "src/main.rs"
+
+[dependencies]
+azo-core = { workspace = true, features = ["std"] }
+azo-io = { workspace = true }
+dynamazo-core = { workspace = true }
+dynamazo-merge = { workspace = true }
+anyhow = { workspace = true }
+clap = { version = "4", features = ["derive"] }
+mimalloc = { version = "0.1", default-features = false }

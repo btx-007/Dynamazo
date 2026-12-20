@@ -1,0 +1,15 @@
+[package]
+name = "dynamazo-core"
+description = "Dynamazo image engine: tone compression and develop settings (no_std + alloc capable)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["std"]
+# `std` adds multi-threading. Without it the crate is no_std + alloc.
+std = ["azo-core/std"]
+
+[dependencies]
+azo-core = { workspace = true }
+libm = "0.2"

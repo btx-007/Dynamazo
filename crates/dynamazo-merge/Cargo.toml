@@ -1,0 +1,14 @@
+[package]
+name = "dynamazo-merge"
+description = "Exposure series: reading, aligning and merging into one scene image"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+azo-core = { workspace = true, features = ["std"] }
+azo-io = { workspace = true }
+dynamazo-raw = { workspace = true }
+anyhow = { workspace = true }
+rayon = { workspace = true }
+kamadak-exif = "0.6"

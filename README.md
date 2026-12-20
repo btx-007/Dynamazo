@@ -1,0 +1,17 @@
+# Dynamazo
+
+Merges differently exposed photos of one scene into a single picture with the full brightness range, and turns it into a
+natural-looking image. Sister app of [Silverazo](https://github.com/btx-007/Silverazo) and
+[Colorazo](https://github.com/btx-007/Colorazo).
+
+**Status:** early development. The merge engine works from the command line; there is no window yet.
+
+```
+dynamazo-cli info  P1.RW2 P2.RW2 P3.RW2
+dynamazo-cli merge P1.RW2 P2.RW2 P3.RW2 -o result.tif --tone-compression 30
+```
+
+Reads camera RAW files (standard Bayer sensors), JPEG, TIFF and PNG. Building needs a recent Rust toolchain and a checkout of
+Silverazo next to this folder. Checks: `scripts/check.ps1`.
+
+Licence: Apache-2.0. RAW files are read with [rawler](https://github.com/dnglab/dnglab) (LGPL-2.1).
