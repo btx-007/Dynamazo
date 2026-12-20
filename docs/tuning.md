@@ -55,3 +55,15 @@ Where the code differs from the first design, or a constant was chosen by lookin
 - Method tables were widened after contact sheets on three series; the plan's values were hard to tell apart.
 - Colour follows contrast with exponent 0.4 (plan: 0.6) and starts 10 % stronger for scene light.
 - Extra detail is soft-limited at 0.5 EV and fades out in the deepest shadows to keep noise down.
+
+## Merge window and Find series
+- **Find series** groups photos taken one after another: at most 2 s plus 1.5 × the shutter time of the previous
+  photo (never more than 10 s), same camera and focal length, and at least 1 EV between darkest and brightest.
+  The plan's plain "within 10 s" joined brackets taken right after each other (7–9 s apart) and listed ordinary
+  photos with slightly different auto exposure. The aperture is not compared: some lenses report a different one
+  for every photo of a bracket. Photos with an unset camera clock (0000:00:00) count as having no time.
+  Result on the user's five folders: all 166 known series found, 2 extra pairs (manual lens), about 1 s per folder.
+- **Preview** merges photos shrunk to 1600 px. Alignment takes most of the time (about 2 s for five photos), so
+  the positions are kept until the choice of photos changes; other options then update in about 0.3 s.
+- The manual exposure step is offered for the whole series only, not per photo; files are then sorted by name.
+

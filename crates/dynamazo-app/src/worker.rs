@@ -518,7 +518,7 @@ fn create(
         let mut warnings = sub.warnings.clone();
         warnings.extend(m.warnings);
         let paths: Vec<PathBuf> = sub.shots.iter().map(|x| x.path.clone()).collect();
-        let title = format!("{} (+{})", name(&paths[0]), paths.len() - 1);
+        let title = format!("{} (+{})", name(&paths[sub.reference]), paths.len() - 1);
         Ok(new_doc(
             title,
             paths,
