@@ -21,6 +21,8 @@ use std::time::Instant;
 pub const PREVIEW_EDGE: u32 = 1600;
 /// Long edge of the photo thumbnails in the merge window.
 const THUMB_EDGE: u32 = 240;
+/// Long edge of the preset thumbnails.
+const PRESET_EDGE: u32 = 220;
 
 /// One photo of a series as the merge window lists it.
 #[derive(Clone)]
@@ -118,6 +120,11 @@ pub enum Job {
         set: Develop,
         path: PathBuf,
     },
+    /// Small pictures of the open picture with other settings (presets, Last Edits); keys come back.
+    Thumbs {
+        pic: u64,
+        list: Vec<(String, Develop)>,
+    },
 }
 
 pub enum Done {
@@ -161,6 +168,11 @@ pub enum Done {
     },
     Exported(PathBuf),
     ExportFailed(String),
+    Thumb {
+        pic: u64,
+        key: String,
+        image: Rgb,
+    },
 }
 
 /// Layers and the white balance they were made with.
@@ -183,6 +195,8 @@ struct State {
     doc: Option<Arc<Doc>>,
     preview: Option<Cached>,
     full: Option<Cached>,
+    /// The picture at thumbnail size and its layers.
+    small: Option<(ImageF32, Cached)>,
 }
 
 fn wb(s: &Develop) -> (f32, f32) {
@@ -211,6 +225,28 @@ impl State {
             });
         }
         &self.full.as_ref().unwrap().layers
+    }
+
+    /// The picture at thumbnail size with `set`; brightness measured on the preview, as for the full picture.
+    fn thumb(&mut self, doc: &Doc, set: &Develop) -> ImageF32 {
+        if self.small.as_ref().is_none_or(|(_, c)| c.wb != wb(set)) {
+            let stats = self.preview_layers(doc, set).stats;
+            let img = self
+                .small
+                .take()
+                .map(|(i, _)| i)
+                .unwrap_or_else(|| doc.preview.downscale_to(PRESET_EDGE));
+            let layers = Layers::new(&img, doc.source, set, Some(stats));
+            self.small = Some((
+                img,
+                Cached {
+                    wb: wb(set),
+                    layers,
+                },
+            ));
+        }
+        let (img, c) = self.small.as_ref().unwrap();
+        render(img, &c.layers, set)
     }
 }
 
@@ -244,16 +280,19 @@ fn run(st: &mut State, jobs: Vec<Job>) -> Vec<Done> {
     let mut exports = Vec::new();
     let mut preview = None;
     let (mut tile, mut loupe) = (None, None);
+    let mut thumbs = Vec::new();
     for j in jobs {
         match j {
             Job::Open(paths) => {
                 open = Some(paths);
                 // Older requests belong to the previous picture.
                 preview = None;
+                thumbs.clear();
                 tile = None;
                 loupe = None;
             }
             Job::Export { set, path } => exports.push((set, path)),
+            Job::Thumbs { pic, list } => thumbs.extend(list.into_iter().map(|(k, s)| (pic, k, s))),
             Job::Gather { paths, step } => {
                 merge_preview = None;
                 out.push(gather(st, &paths, step));
@@ -270,7 +309,9 @@ fn run(st: &mut State, jobs: Vec<Job>) -> Vec<Done> {
                     preview = None;
                     tile = None;
                     loupe = None;
+                    thumbs.clear();
                     st.preview = None;
+                    st.small = None;
                     st.full = None;
                     st.doc = Some(d);
                 }
@@ -362,6 +403,10 @@ fn run(st: &mut State, jobs: Vec<Job>) -> Vec<Done> {
             after: Rgb::of(&after),
             before: Rgb::of(&before),
         });
+    }
+    for (pic, key, set) in thumbs {
+        let image = Rgb::of(&st.thumb(&doc, &set));
+        out.push(Done::Thumb { pic, key, image });
     }
     out
 }
@@ -622,7 +667,12 @@ mod tests {
             ..Default::default()
         };
         let set = Develop::default();
-        let jobs = (1..=5).map(|gen| Job::Preview { gen, set }).collect();
+        let jobs = (1..=5)
+            .map(|gen| Job::Preview {
+                gen,
+                set: set.clone(),
+            })
+            .collect();
         let out = run(&mut st, jobs);
         assert_eq!(out.len(), 1);
         assert!(matches!(out[0], Done::Preview { gen: 5, .. }));
@@ -644,7 +694,7 @@ mod tests {
         for (scale, want) in [(1.0, (50, 40)), (0.5, (25, 20))] {
             let jobs = vec![Job::Region {
                 gen: 1,
-                set,
+                set: set.clone(),
                 region,
                 scale,
                 purpose: Purpose::Loupe,
@@ -673,5 +723,33 @@ mod tests {
         set.temperature = 40.0;
         st.preview_layers(&d, &set);
         assert_eq!(st.preview.as_ref().unwrap().wb, (40.0, 0.0));
+    }
+
+    #[test]
+    fn thumbnails_come_back_under_their_keys() {
+        let mut st = State {
+            doc: Some(doc()),
+            ..Default::default()
+        };
+        let warm = Develop {
+            temperature: 60.0,
+            ..Develop::default()
+        };
+        let jobs = vec![Job::Thumbs {
+            pic: 1,
+            list: vec![("b:01".into(), Develop::default()), ("b:02".into(), warm)],
+        }];
+        let out = run(&mut st, jobs);
+        let keys: Vec<_> = out
+            .iter()
+            .map(|d| match d {
+                Done::Thumb { key, image, .. } => {
+                    assert!(image.w <= PRESET_EDGE && image.w > 0);
+                    key.clone()
+                }
+                _ => panic!("not a thumbnail"),
+            })
+            .collect();
+        assert_eq!(keys, ["b:01", "b:02"]);
     }
 }

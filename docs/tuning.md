@@ -67,3 +67,21 @@ Where the code differs from the first design, or a constant was chosen by lookin
   the positions are kept until the choice of photos changes; other options then update in about 0.3 s.
 - The manual exposure step is offered for the whole series only, not per photo; files are then sorted by name.
 
+## Presets and finishing (phase 6)
+- **Finishing steps** run on the finished picture, in the order graduated filter, vignette, levels, curves. The
+  graduated filter changes brightness by up to ±2 EV; brightening eases into white (`v·g / (1 + (g−1)·v)`) instead of
+  clipping, darkening is a plain factor. Vignette, levels and the RGB curve work on the sRGB-encoded brightness, the
+  R, G and B curves on the encoded channels. Brightness changes keep the hue. Cost at 1600 px: about 10 ms on top of
+  25 ms (`cargo run --release -p dynamazo-core --example finish_time`).
+- **Graduated filter geometry:** Shift ±100 moves the edge to the top or bottom edge of the picture; Blend 100 makes
+  the soft part as tall as the picture; Rotation turns it around the middle.
+- **Vignette centre** stays in the middle of the picture: there is no control to move it yet.
+- **32 presets** were judged on four of the user's series (city sunset, mill with waterfall, church against a grey
+  sky, a G80 landscape), side by side with `examples/sheet.rs`. Six were softened after the first look: Gentle
+  Contrast and Stormy got lighter shadows; Golden Hour, Night Shade and Ember a weaker vignette or graduated filter;
+  Split Light a much weaker blue curve (it turned dark buildings purple).
+- **My Presets** has no personal categories (the sister apps have them); favourites, recently used, import and
+  export, update, rename and delete are there. Preset files end in `.dynpreset` (JSON).
+- **Last Edits** are recorded when a picture is exported and show the exported file name and the date (UTC).
+- "01 Balanced" is applied to every new merge; a single photo opens with the default settings.
+

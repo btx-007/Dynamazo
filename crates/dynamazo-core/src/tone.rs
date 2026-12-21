@@ -4,13 +4,18 @@
 //! One curve compresses the base and carries the tonality sliders; details are added back with their own
 //! strength. A display curve with toe and shoulder ends the chain. Colours follow the brightness.
 
-use crate::settings::{Depth, Detail, Develop, Drama, EXPOSURE_EV};
+use crate::settings::{Depth, Detail, Develop, Drama, EXPOSURE_EV, GRAD_EV};
 use alloc::vec::Vec;
 use azo_core::blur::{guided_filter, radius_px};
-use azo_core::color::{linear_to_oklab, luma709, oklab_to_linear};
+use azo_core::color::{linear_to_oklab, linear_to_srgb, luma709, oklab_to_linear, srgb_to_linear};
+use azo_core::filters::curves::CurveLut;
+use azo_core::filters::vignette::{VignetteMap, VignetteParams};
+use azo_core::filters::Canvas;
 use azo_core::image::{GrayF32, ImageF32, Region};
-use azo_core::math::{clamp01, expf, powf, smooth, sqrtf};
+use azo_core::math::{clamp01, cosf, expf, powf, smooth, sqrtf};
 use azo_core::par;
+use azo_core::settings::curve_is_identity;
+use azo_core::tables::PowFixed;
 
 /// Smallest light value that is told apart from black.
 const FLOOR: f32 = 1.0 / 4096.0;
@@ -96,7 +101,7 @@ fn percentile(sorted: &[f32], p: f32) -> f32 {
 impl Layers {
     /// `stats` from the full picture may be given for a smaller preview.
     pub fn new(scene: &ImageF32, source: Source, set: &Develop, stats: Option<SceneStats>) -> Self {
-        let gains = white_balance(&set.clamped());
+        let gains = white_balance(&set.clone().clamped());
         let mut x = GrayF32::new(scene.w, scene.h);
         par::for_each_chunk_mut(&mut x.data, |start, chunk| {
             for (v, p) in chunk.iter_mut().zip(&scene.data[start..]) {
@@ -345,11 +350,20 @@ struct Pass<'a> {
     display: Display,
     shift: f32,
     color: f32,
+    finish: Option<Finish>,
 }
 
 impl<'a> Pass<'a> {
-    fn new(scene: &'a ImageF32, l: &'a Layers, set: &Develop) -> Self {
-        let set = set.clamped();
+    /// `canvas` places the pixels being rendered on the whole picture.
+    fn new(
+        scene: &'a ImageF32,
+        l: &'a Layers,
+        set: &Develop,
+        canvas: Canvas,
+        w: usize,
+        h: usize,
+    ) -> Self {
+        let set = set.clone().clamped();
         let m = Method::new(&set);
         let curve = Curve::new(&set, &m, &l.stats);
         // White depends on the picture and the curve, not on Exposure, which would cancel itself otherwise.
@@ -372,11 +386,22 @@ impl<'a> Pass<'a> {
             display,
             shift,
             color,
+            finish: Finish::new(&set, canvas, w, h),
+        }
+    }
+
+    /// Pixel `i` of the scene, which is pixel (`x`, `y`) of the rendered part.
+    #[inline]
+    fn pixel(&self, i: usize, x: usize, y: usize) -> [f32; 3] {
+        let p = self.tone(i);
+        match &self.finish {
+            Some(f) => f.apply(p, x, y),
+            None => p,
         }
     }
 
     #[inline]
-    fn pixel(&self, i: usize) -> [f32; 3] {
+    fn tone(&self, i: usize) -> [f32; 3] {
         let (l, m) = (self.l, &self.m);
         let (x, b) = (l.x.data[i], l.smooth[2].data[i]);
         let (s1, s2) = (l.smooth[0].data[i], l.smooth[1].data[i]);
@@ -399,11 +424,13 @@ impl<'a> Pass<'a> {
 
 /// Develops a picture; the result is linear, 0..1. `l` must belong to `scene` and the same white balance.
 pub fn render(scene: &ImageF32, l: &Layers, set: &Develop) -> ImageF32 {
-    let pass = Pass::new(scene, l, set);
+    let (w, h) = (scene.w as usize, scene.h as usize);
+    let pass = Pass::new(scene, l, set, Canvas::whole(scene.w, scene.h), w, h);
     let mut out = ImageF32::new(scene.w, scene.h);
     par::for_each_chunk_mut(&mut out.data, |start, chunk| {
         for (j, p) in chunk.iter_mut().enumerate() {
-            *p = pass.pixel(start + j);
+            let i = start + j;
+            *p = pass.pixel(i, i % w.max(1), i / w.max(1));
         }
     });
     out
@@ -413,14 +440,20 @@ pub fn render(scene: &ImageF32, l: &Layers, set: &Develop) -> ImageF32 {
 /// out of [`render`].
 pub fn render_region(scene: &ImageF32, l: &Layers, set: &Develop, r: Region) -> ImageF32 {
     let r = r.clip(scene.w, scene.h);
-    let pass = Pass::new(scene, l, set);
+    let canvas = Canvas {
+        ox: r.x,
+        oy: r.y,
+        ..Canvas::whole(scene.w, scene.h)
+    };
+    let pass = Pass::new(scene, l, set, canvas, r.w as usize, r.h as usize);
     let mut out = ImageF32::new(r.w, r.h);
     let w = r.w.max(1) as usize;
     par::for_each_chunk_mut(&mut out.data, |start, chunk| {
         for (j, p) in chunk.iter_mut().enumerate() {
             let k = start + j;
-            let (x, y) = (r.x as usize + k % w, r.y as usize + k / w);
-            *p = pass.pixel(y * scene.w as usize + x);
+            let (lx, ly) = (k % w, k / w);
+            let (x, y) = (r.x as usize + lx, r.y as usize + ly);
+            *p = pass.pixel(y * scene.w as usize + x, lx, ly);
         }
     });
     out
@@ -447,6 +480,120 @@ fn recolor(src: [f32; 3], y: f32, color: f32) -> [f32; 3] {
         }
     }
     d.map(|v| clamp01(y + v * k))
+}
+
+/// Graduated filter, vignette, levels and curves: the last steps, on the finished picture.
+struct Finish {
+    /// Graduated filter: edge position `d = a·x + b·y + c` in short sides, edge half width, EV above and below.
+    grad: Option<([f32; 3], f32, f32, f32)>,
+    canvas: Canvas,
+    vignette: Option<VignetteMap>,
+    /// Levels: black, white and the power for the middle.
+    levels: Option<(f32, f32, PowFixed)>,
+    curve: Option<CurveLut>,
+    channels: Option<[CurveLut; 3]>,
+}
+
+impl Finish {
+    fn new(s: &Develop, canvas: Canvas, w: usize, h: usize) -> Option<Self> {
+        let g = &s.graduated;
+        let grad = (!g.is_off()).then(|| {
+            let short = canvas.short();
+            let (sin, cos) = {
+                let a = g.rotation.to_radians();
+                (libm::sinf(a), cosf(a))
+            };
+            // Distance below the edge, measured across it; Shift ±100 moves the edge to the top or bottom.
+            let (a, b) = (-sin / short, cos / short);
+            let half = 0.5 * canvas.h / short;
+            let c = -(a * canvas.w + b * canvas.h) / 2.0 - g.shift / 100.0 * half;
+            let width = (g.blend / 100.0 * 2.0 * half).max(1e-3) / 2.0;
+            (
+                [a, b, c],
+                width,
+                g.upper / 100.0 * GRAD_EV,
+                g.lower / 100.0 * GRAD_EV,
+            )
+        });
+        let v = &s.vignette;
+        let params = VignetteParams {
+            amount: (v.amount / 100.0).clamp(-1.0, 1.0),
+            shape: v.shape,
+            size: v.size,
+            center: v.center,
+        };
+        let vignette = VignetteMap::new(&params, &canvas, w, h);
+        let lv = &s.levels;
+        let levels = (!lv.is_identity()).then(|| {
+            let black = lv.shadows / 100.0;
+            let white = (lv.highlights / 100.0).max(black + 1e-4);
+            (
+                black,
+                white,
+                PowFixed::new(1.0 / powf(2.0, (lv.midtones - 50.0) / 25.0)),
+            )
+        });
+        let c = &s.curves;
+        let curve = (!curve_is_identity(&c.rgb)).then(|| CurveLut::new(&c.rgb));
+        let channels = c
+            .has_channel_curves()
+            .then(|| [&c.red, &c.green, &c.blue].map(|p| CurveLut::new(p)));
+        let any = grad.is_some() || vignette.is_some() || levels.is_some() || curve.is_some();
+        (any || channels.is_some()).then_some(Self {
+            grad,
+            canvas,
+            vignette,
+            levels,
+            curve,
+            channels,
+        })
+    }
+
+    #[inline]
+    fn apply(&self, p: [f32; 3], x: usize, y: usize) -> [f32; 3] {
+        let mut p = p;
+        let y0 = luma709(p);
+        let mut v = y0;
+        if let Some(([a, b, c], width, up, low)) = self.grad {
+            let d = a * self.canvas.x(x) + b * self.canvas.y(y) + c;
+            let ev = up + (low - up) * smooth(-width, width, d);
+            if ev != 0.0 {
+                v = exposure(v, exp2(ev));
+            }
+        }
+        if self.vignette.is_some() || self.levels.is_some() || self.curve.is_some() {
+            let mut e = linear_to_srgb(clamp01(v));
+            if let Some(m) = &self.vignette {
+                e = m.tone(x, y, e);
+            }
+            if let Some((black, white, pow)) = &self.levels {
+                e = pow.pow(clamp01((e - black) / (white - black)));
+            }
+            if let Some(c) = &self.curve {
+                e = c.eval(e);
+            }
+            v = srgb_to_linear(clamp01(e));
+        }
+        if v != y0 {
+            p = recolor(p, v, 1.0);
+        }
+        if let Some(ch) = &self.channels {
+            for (v, c) in p.iter_mut().zip(ch) {
+                *v = srgb_to_linear(c.eval(linear_to_srgb(clamp01(*v))));
+            }
+        }
+        p
+    }
+}
+
+/// Brightness `v` times `gain`; brightening eases into white instead of clipping.
+#[inline]
+fn exposure(v: f32, gain: f32) -> f32 {
+    if gain > 1.0 {
+        v * gain / (1.0 + (gain - 1.0) * v)
+    } else {
+        v * gain
+    }
 }
 
 /// Splits and renders in one go.

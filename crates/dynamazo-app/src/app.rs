@@ -1,16 +1,18 @@
 //! The editor window (BUILD_PLAN §8): picture in the middle, loupe, histogram and settings on the right.
 
 use crate::i18n::{tr, trf};
+use crate::left::{self, LeftAsk, LeftOut, LeftState};
+use crate::library::Library;
 use crate::merge::{find_window, Ask, FindUi, MergeUi};
 use crate::panel;
 use crate::prefs::Prefs;
 use crate::worker::{self, Doc, Done, Job, Purpose, Rgb};
 use azo_core::image::Region;
-use azo_ui::history::History;
+use azo_ui::history::{History, Snapshots};
 use azo_ui::view::{self, CompareMode, View, ZoomPref};
 use crossbeam_channel::{Receiver, Sender};
 use dynamazo_core::screen::Histogram;
-use dynamazo_core::{Develop, SceneStats};
+use dynamazo_core::{presets, Develop, SceneStats};
 use egui::{Color32, Key, Modifiers, Pos2, TextureHandle, TextureOptions};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -72,6 +74,10 @@ struct Demo {
     /// Stay in the merge window and take the picture there.
     merge: bool,
     find: Option<PathBuf>,
+    /// Built-in preset number to apply after opening.
+    preset: Option<u8>,
+    /// Scroll the settings to the end (finishing steps).
+    panel_end: bool,
     stage: u8,
     frames: u32,
 }
@@ -96,40 +102,12 @@ impl Demo {
             fullscreen: var("DYNAMAZO_FULLSCREEN").is_some(),
             merge: var("DYNAMAZO_MERGE").is_some(),
             find: var("DYNAMAZO_FIND").map(PathBuf::from),
+            preset: var("DYNAMAZO_PRESET").and_then(|p| p.parse().ok()),
+            panel_end: var("DYNAMAZO_PANEL_END").is_some(),
             stage: 0,
             frames: 0,
         })
     }
-}
-
-/// Applies `key=value,…` to the settings (the screenshot mode and tests).
-pub fn apply_text(set: &mut Develop, text: &str) -> Result<(), String> {
-    use dynamazo_core::{Depth, Detail, Drama};
-    for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-        let (k, v) = part.split_once('=').ok_or(format!("no value in {part}"))?;
-        let num = || v.parse::<f32>().map_err(|_| format!("not a number: {v}"));
-        let bad = || format!("unknown value: {part}");
-        match k {
-            "depth" => set.depth = Depth::from_key(v).ok_or_else(bad)?,
-            "detail" => set.detail = Detail::from_key(v).ok_or_else(bad)?,
-            "drama" => set.drama = Drama::from_key(v).ok_or_else(bad)?,
-            "tone_compression" => set.tone_compression = num()?,
-            "method_strength" => set.method_strength = num()?,
-            "exposure" => set.exposure = num()?,
-            "shadows" => set.shadows = num()?,
-            "highlights" => set.highlights = num()?,
-            "contrast" => set.contrast = num()?,
-            "blacks" => set.blacks = num()?,
-            "whites" => set.whites = num()?,
-            "structure" => set.structure = num()?,
-            "saturation" => set.saturation = num()?,
-            "temperature" => set.temperature = num()?,
-            "tint" => set.tint = num()?,
-            _ => return Err(format!("unknown setting: {k}")),
-        }
-    }
-    *set = set.clamped();
-    Ok(())
 }
 
 pub struct DynamazoApp {
@@ -165,6 +143,15 @@ pub struct DynamazoApp {
     /// The picture in the editor was made in the merge window.
     from_merge: bool,
     find: Option<FindUi>,
+    lib: Library,
+    left: LeftState,
+    snaps: Snapshots<Develop>,
+    /// Settings shown while the pointer rests on a preset, Last Edit or snapshot.
+    hover_set: Option<Develop>,
+    /// Counts opened pictures; preset pictures carry the one they belong to.
+    pic: u64,
+    /// Settings of the export being written, for Last Edits.
+    exporting: Option<Develop>,
 }
 
 impl DynamazoApp {
@@ -201,6 +188,12 @@ impl DynamazoApp {
             in_merge: false,
             from_merge: false,
             find: None,
+            lib: Library::load_from(&Library::path()),
+            left: LeftState::new(),
+            snaps: Snapshots::default(),
+            hover_set: None,
+            pic: 0,
+            exporting: None,
         };
         if let Some(d) = &app.demo {
             app.loupe_spot = d.loupe;
@@ -339,11 +332,17 @@ impl DynamazoApp {
         }
         if let Some(path) = d.save_file() {
             self.busy = Some(tr("busy.exporting").to_string());
+            self.exporting = Some(self.set.clone());
             let _ = self.jobs.send(Job::Export {
-                set: self.set,
+                set: self.set.clone(),
                 path,
             });
         }
+    }
+
+    /// What the picture shows: the settings, or a preset the pointer rests on.
+    fn shown(&self) -> &Develop {
+        self.hover_set.as_ref().unwrap_or(&self.set)
     }
 
     /// The settings changed: render a new preview.
@@ -352,8 +351,43 @@ impl DynamazoApp {
         if self.doc.is_some() {
             let _ = self.jobs.send(Job::Preview {
                 gen: self.gen,
-                set: self.set,
+                set: self.shown().clone(),
             });
+        }
+    }
+
+    fn save_library(&mut self) {
+        if let Err(e) = self.lib.save_to(&Library::path()) {
+            self.toast(trf("toast.prefs_failed", &[&e]), true);
+        }
+    }
+
+    fn left_asks(&mut self, out: LeftOut) {
+        if out.hover != self.hover_set {
+            self.hover_set = out.hover;
+            self.changed();
+        }
+        for a in out.asks {
+            match a {
+                LeftAsk::Apply { label, set, key } => {
+                    self.hover_set = None;
+                    self.set = *set;
+                    self.changed();
+                    self.commit(&label);
+                    if let Some(k) = key {
+                        self.lib.mark_used(&k);
+                        self.save_library();
+                    }
+                }
+                LeftAsk::History(i) => {
+                    if let Some(s) = self.history.select(i) {
+                        self.set = s;
+                        self.changed();
+                    }
+                }
+                LeftAsk::LibraryChanged => self.save_library(),
+                LeftAsk::Message(m, error) => self.toast(m, error),
+            }
         }
     }
 
@@ -438,13 +472,25 @@ impl DynamazoApp {
                         loupe: None,
                         loupe_asked: None,
                     });
-                    self.set = Develop::default();
+                    self.set = if self.from_merge {
+                        presets::first().settings()
+                    } else {
+                        Develop::default()
+                    };
+                    self.pic += 1;
+                    self.left.new_picture();
+                    self.snaps = Snapshots::default();
+                    self.hover_set = None;
+                    let preset = self.demo.as_ref().and_then(|d| d.preset);
+                    if let Some(p) = presets::PRESETS.iter().find(|p| Some(p.number) == preset) {
+                        self.set = p.settings();
+                    }
                     if let Some(text) = self.demo.as_ref().and_then(|d| d.set.clone()) {
-                        if let Err(e) = apply_text(&mut self.set, &text) {
+                        if let Err(e) = self.set.apply_text(&text) {
                             eprintln!("DYNAMAZO_SET: {e}");
                         }
                     }
-                    self.history = History::new(tr("history.open"), self.set);
+                    self.history = History::new(tr("history.open"), self.set.clone());
                     self.changed();
                 }
                 Done::OpenFailed(e) => {
@@ -532,12 +578,27 @@ impl DynamazoApp {
                         f.result = Some(r);
                     }
                 }
+                Done::Thumb { pic, key, image } => {
+                    if pic == self.pic {
+                        let tex = self.texture(&format!("thumb {key}"), &image, false);
+                        self.left.thumb_arrived(key, tex);
+                    }
+                }
                 Done::Exported(p) => {
                     self.busy = None;
+                    if let Some(s) = self.exporting.take() {
+                        let name = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        self.lib.record_last_edit(&name, &s);
+                        self.save_library();
+                    }
                     self.toast(trf("toast.exported", &[&p.display()]), false);
                 }
                 Done::ExportFailed(e) => {
                     self.busy = None;
+                    self.exporting = None;
                     self.toast(trf("toast.export_failed", &[&e]), true);
                 }
             }
@@ -546,6 +607,7 @@ impl DynamazoApp {
 
     /// Sharp part of the view and the loupe, once the view and the pointer rest.
     fn schedule(&mut self, pointer_down: bool) {
+        let shown = self.shown().clone();
         let Some(o) = &mut self.doc else {
             return;
         };
@@ -570,7 +632,7 @@ impl DynamazoApp {
                 o.tile_asked = Some((self.gen, region, level));
                 let _ = self.jobs.send(Job::Region {
                     gen: self.gen,
-                    set: self.set,
+                    set: shown.clone(),
                     region,
                     scale,
                     purpose: Purpose::Tile,
@@ -598,7 +660,7 @@ impl DynamazoApp {
                     o.loupe_asked = Some((self.gen, region));
                     let _ = self.jobs.send(Job::Region {
                         gen: self.gen,
-                        set: self.set,
+                        set: shown.clone(),
                         region,
                         scale: 1.0,
                         purpose: Purpose::Loupe,
@@ -871,6 +933,7 @@ impl DynamazoApp {
     }
 
     fn right_panel(&mut self, ui: &mut egui::Ui) {
+        let to_end = self.demo.as_ref().is_some_and(|d| d.panel_end);
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(6.0);
             let o = self.doc.as_ref();
@@ -891,9 +954,10 @@ impl DynamazoApp {
             panel::histogram(ui, o.and_then(|o| o.histogram.as_ref()));
             ui.add_space(6.0);
             let enabled = self.doc.is_some();
-            let mut set = self.set;
+            let mut set = self.set.clone();
+            let hist = self.doc.as_ref().and_then(|o| o.histogram.as_ref());
             let out = ui
-                .add_enabled_ui(enabled, |ui| panel::settings(ui, &mut set))
+                .add_enabled_ui(enabled, |ui| panel::settings(ui, &mut set, hist))
                 .inner;
             if out.edit.changed && set != self.set {
                 self.set = set;
@@ -901,6 +965,9 @@ impl DynamazoApp {
             }
             if out.edit.committed {
                 self.commit(&out.label);
+            }
+            if to_end {
+                ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
             }
         });
     }
@@ -1067,7 +1134,8 @@ impl DynamazoApp {
                 let loupe_ok = d.loupe.is_none()
                     || self.fullscreen
                     || o.loupe.as_ref().is_some_and(|t| t.gen == self.gen);
-                if (tile_ok && loupe_ok && d.frames > 10) || d.frames > 3000 {
+                let thumbs_ok = self.left.complete();
+                if (tile_ok && loupe_ok && thumbs_ok && d.frames > 10) || d.frames > 3000 {
                     self.demo = Some(d);
                     self.take_screenshot(ctx);
                     return;
@@ -1126,6 +1194,32 @@ impl eframe::App for DynamazoApp {
                 .exact_size(360.0)
                 .resizable(false)
                 .show(ui, |ui| self.right_panel(ui));
+            let has = self.doc.is_some();
+            let out = egui::Panel::left("left")
+                .exact_size(300.0)
+                .resizable(false)
+                .show(ui, |ui| {
+                    left::show(
+                        ui,
+                        &mut self.left,
+                        &mut self.lib,
+                        &self.history,
+                        &mut self.snaps,
+                        &self.set,
+                        has,
+                    )
+                })
+                .inner;
+            self.left_asks(out);
+            if has {
+                let list = self.left.wanted(&self.lib);
+                if !list.is_empty() {
+                    let _ = self.jobs.send(Job::Thumbs {
+                        pic: self.pic,
+                        list,
+                    });
+                }
+            }
         }
         egui::CentralPanel::no_frame().show(ui, |ui| self.image_view(ui));
         self.find_ui(&ctx);
@@ -1198,24 +1292,5 @@ impl DynamazoApp {
             self.find = None;
             self.start_merge(paths, None);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use dynamazo_core::{Depth, Drama};
-
-    #[test]
-    fn settings_from_text() {
-        let mut s = Develop::default();
-        apply_text(&mut s, "drama=moody, depth=strong,exposure=20,shadows=500").unwrap();
-        assert_eq!(s.drama, Drama::Moody);
-        assert_eq!(s.depth, Depth::Strong);
-        assert_eq!(s.exposure, 20.0);
-        assert_eq!(s.shadows, 100.0);
-        assert!(apply_text(&mut s, "drama=loud").is_err());
-        assert!(apply_text(&mut s, "colour=3").is_err());
-        assert!(apply_text(&mut s, "exposure").is_err());
     }
 }

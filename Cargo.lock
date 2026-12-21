@@ -710,6 +710,8 @@ version = "0.0.1"
 dependencies = [
  "azo-core",
  "libm",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

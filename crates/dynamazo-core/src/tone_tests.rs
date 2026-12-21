@@ -44,6 +44,17 @@ fn all_settings() -> Vec<Develop> {
             (d.shadows, d.highlights, d.contrast) = (s, -s, -s);
             (d.blacks, d.whites) = (s, -s);
         }));
+        v.push(with(|d| {
+            (d.graduated.upper, d.graduated.lower) = (s, -s);
+            d.graduated.rotation = s;
+            d.vignette.amount = s;
+            d.levels.midtones = 50.0 + s / 2.0;
+        }));
+        v.push(with(|d| {
+            d.curves.rgb = vec![[0.0, 0.1], [0.5, 0.7], [1.0, 0.9]];
+            d.curves.blue = vec![[0.0, 0.0], [0.5, 0.3], [1.0, 1.0]];
+            d.saturation = s;
+        }));
     }
     v.iter_mut().for_each(|d| d.method_strength = 100.0);
     v
@@ -189,10 +200,12 @@ fn a_region_matches_the_whole_picture() {
             0.4 * (x * 0.3).sin().abs(),
         ];
     }
-    let set = Develop {
+    let mut set = Develop {
         drama: crate::Drama::Rough,
         ..Develop::default()
     };
+    set.apply_text("grad_upper=-60, grad_rotation=20, vignette=-50, levels_midtones=60")
+        .unwrap();
     let l = Layers::new(&scene, Source::Scene, &set, None);
     let all = render(&scene, &l, &set);
     let r = Region {
@@ -222,4 +235,78 @@ fn a_region_matches_the_whole_picture() {
         },
     );
     assert_eq!((edge.w, edge.h), (10, 10));
+}
+
+/// Brightness of a flat grey picture after the finishing steps.
+fn finished(f: impl Fn(&mut Develop)) -> ImageF32 {
+    let scene = ImageF32 {
+        w: 60,
+        h: 40,
+        data: vec![[0.2, 0.15, 0.1]; 2400],
+    };
+    let set = with(f);
+    develop(&scene, Source::Photo, &set).0
+}
+
+#[test]
+fn the_graduated_filter_darkens_above_and_keeps_the_colour() {
+    let plain = finished(|_| {});
+    let out = finished(|d| d.graduated.upper = -50.0);
+    let (top, bottom) = (out.data[30], out.data[39 * 60 + 30]);
+    let p = plain.data[30];
+    assert!(
+        (luma709(top) / luma709(p) - 0.5).abs() < 0.02,
+        "1 EV darker"
+    );
+    assert!((luma709(bottom) - luma709(p)).abs() < 0.002);
+    assert!((top[0] / top[2] - p[0] / p[2]).abs() < 0.01, "same hue");
+    // Turned upside down, the bottom gets darker.
+    let out = finished(|d| (d.graduated.upper, d.graduated.rotation) = (-50.0, 180.0));
+    assert!(luma709(out.data[39 * 60 + 30]) < luma709(p) * 0.6);
+    // Shift moves the edge.
+    let low = finished(|d| (d.graduated.upper, d.graduated.shift) = (-50.0, 80.0));
+    assert!(luma709(low.data[20 * 60 + 30]) < luma709(out.data[20 * 60 + 30]) + 0.001);
+}
+
+#[test]
+fn vignette_levels_and_curves_work_on_the_finished_picture() {
+    let plain = finished(|_| {});
+    let p = luma709(plain.data[20 * 60 + 30]);
+    let v = finished(|d| d.vignette.amount = -80.0);
+    assert!(luma709(v.data[0]) < luma709(plain.data[0]) * 0.5);
+    assert!((luma709(v.data[20 * 60 + 30]) - p).abs() < 0.002);
+    let lv = finished(|d| d.levels.midtones = 80.0);
+    assert!(luma709(lv.data[0]) > p * 1.2, "lighter middle");
+    let c = finished(|d| d.curves.rgb = vec![[0.0, 0.0], [0.5, 0.3], [1.0, 1.0]]);
+    assert!(luma709(c.data[0]) < p);
+    let r = finished(|d| d.curves.red = vec![[0.0, 0.0], [0.5, 0.8], [1.0, 1.0]]);
+    assert!(
+        r.data[0][0] > plain.data[0][0] * 1.3 && (r.data[0][2] - plain.data[0][2]).abs() < 1e-4
+    );
+}
+
+#[test]
+fn settings_survive_a_file_and_text() {
+    let mut s = Develop::default();
+    s.apply_text(
+        "drama=moody, depth=strong, exposure=20, shadows=500, grad_lower=30, curve=0:0 0.4:0.5 1:1",
+    )
+    .unwrap();
+    assert_eq!(s.drama, Drama::Moody);
+    assert_eq!(s.depth, Depth::Strong);
+    assert_eq!(
+        (s.exposure, s.shadows, s.graduated.lower),
+        (20.0, 100.0, 30.0)
+    );
+    assert_eq!(s.curves.rgb.len(), 3);
+    assert!(s.apply_text("drama=loud").is_err());
+    assert!(s.apply_text("colour=3").is_err());
+    assert!(s.apply_text("exposure").is_err());
+    let json = serde_json::to_string(&s).unwrap();
+    assert!(json.contains("\"moody\""));
+    let back: Develop = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, s);
+    // Missing values take their defaults.
+    let part: Develop = serde_json::from_str(r#"{"exposure": 10}"#).unwrap();
+    assert_eq!(part, with(|d| d.exposure = 10.0));
 }

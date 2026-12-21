@@ -13,3 +13,7 @@ std = ["azo-core/std"]
 [dependencies]
 azo-core = { workspace = true }
 libm = "0.2"
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+
+[dev-dependencies]
+serde_json = "1"

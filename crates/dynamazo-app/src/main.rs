@@ -5,6 +5,8 @@
 
 mod app;
 mod i18n;
+mod left;
+mod library;
 mod merge;
 mod panel;
 mod prefs;

@@ -41,6 +41,7 @@ mod tests {
     fn built_keys_are_translated() {
         let files = [STRINGS.en, STRINGS.es, STRINGS.de].map(azo_ui::i18n::parse);
         let mut keys: Vec<String> = crate::panel::built_keys();
+        keys.extend(crate::left::built_keys());
         keys.sort();
         for k in keys {
             for (code, f) in ["en", "es", "de"].iter().zip(&files) {
