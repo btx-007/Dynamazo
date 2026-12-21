@@ -3,13 +3,15 @@
 use crate::i18n::{tr, trf};
 use crate::left::{self, LeftAsk, LeftOut, LeftState};
 use crate::library::Library;
+use crate::local::{self, ImageGeo, LocalUi};
 use crate::merge::{find_window, Ask, FindUi, MergeUi};
 use crate::panel;
 use crate::prefs::Prefs;
 use crate::worker::{self, Doc, Done, Job, Purpose, Rgb};
-use azo_core::image::Region;
+use azo_core::image::{ImageF32, Region};
 use azo_ui::history::{History, Snapshots};
 use azo_ui::view::{self, CompareMode, View, ZoomPref};
+use azo_ui::widgets::Edit;
 use crossbeam_channel::{Receiver, Sender};
 use dynamazo_core::screen::Histogram;
 use dynamazo_core::{presets, Develop, SceneStats};
@@ -78,6 +80,10 @@ struct Demo {
     preset: Option<u8>,
     /// Scroll the settings to the end (finishing steps).
     panel_end: bool,
+    /// Local adjustments to add, see [`demo_locals`].
+    local: Option<String>,
+    /// Select this adjustment and show its mask (`DYNAMAZO_LOCAL_SHOW=1` or `1:bw`).
+    local_show: Option<(usize, bool)>,
     stage: u8,
     frames: u32,
 }
@@ -104,6 +110,11 @@ impl Demo {
             find: var("DYNAMAZO_FIND").map(PathBuf::from),
             preset: var("DYNAMAZO_PRESET").and_then(|p| p.parse().ok()),
             panel_end: var("DYNAMAZO_PANEL_END").is_some(),
+            local: var("DYNAMAZO_LOCAL"),
+            local_show: var("DYNAMAZO_LOCAL_SHOW").and_then(|s| {
+                let (i, mode) = s.split_once(':').unwrap_or((&s, ""));
+                Some((i.trim().parse().ok()?, mode == "bw"))
+            }),
             stage: 0,
             frames: 0,
         })
@@ -152,6 +163,10 @@ pub struct DynamazoApp {
     pic: u64,
     /// Settings of the export being written, for Last Edits.
     exporting: Option<Develop>,
+    local: LocalUi,
+    ai: crate::ai::AiState,
+    /// The default rendering of the preview (masks, overlay, AI tools) and its id.
+    base: Option<(Arc<ImageF32>, u64)>,
 }
 
 impl DynamazoApp {
@@ -194,6 +209,12 @@ impl DynamazoApp {
             hover_set: None,
             pic: 0,
             exporting: None,
+            local: LocalUi::default(),
+            ai: {
+                let c = cc.egui_ctx.clone();
+                crate::ai::AiState::new(move || c.request_repaint())
+            },
+            base: None,
         };
         if let Some(d) = &app.demo {
             app.loupe_spot = d.loupe;
@@ -363,15 +384,28 @@ impl DynamazoApp {
     }
 
     fn left_asks(&mut self, out: LeftOut) {
-        if out.hover != self.hover_set {
-            self.hover_set = out.hover;
+        // Presets and Last Edits change the look; the picture's local adjustments stay.
+        let hover = out.hover.map(|mut s| {
+            if !s.local.present {
+                s.local = self.set.local.clone();
+            }
+            s
+        });
+        if hover != self.hover_set {
+            self.hover_set = hover;
             self.changed();
         }
         for a in out.asks {
             match a {
                 LeftAsk::Apply { label, set, key } => {
                     self.hover_set = None;
+                    let local = std::mem::take(&mut self.set.local);
+                    let whole = set.local.present;
                     self.set = *set;
+                    if !whole {
+                        self.set.local = local;
+                    }
+                    self.local.sync(&self.set.local.list);
                     self.changed();
                     self.commit(&label);
                     if let Some(k) = key {
@@ -393,6 +427,19 @@ impl DynamazoApp {
 
     fn commit(&mut self, label: &str) {
         self.history.commit(label, &self.set);
+    }
+
+    /// A local adjustment changed: render, and on a finished change add a history step.
+    fn edited(&mut self, e: Edit, label: &str) {
+        if e.changed {
+            self.changed();
+        }
+        if e.committed {
+            if !e.changed {
+                self.changed();
+            }
+            self.commit(label);
+        }
     }
 
     fn undo(&mut self) {
@@ -478,6 +525,8 @@ impl DynamazoApp {
                         Develop::default()
                     };
                     self.pic += 1;
+                    self.local.reset();
+                    self.base = None;
                     self.left.new_picture();
                     self.snaps = Snapshots::default();
                     self.hover_set = None;
@@ -490,8 +539,27 @@ impl DynamazoApp {
                             eprintln!("DYNAMAZO_SET: {e}");
                         }
                     }
+                    if let Some(text) = self.demo.as_ref().and_then(|d| d.local.clone()) {
+                        match demo_locals(&text) {
+                            Ok(l) => {
+                                self.set.local.present = true;
+                                self.set.local.list = l;
+                            }
+                            Err(e) => eprintln!("DYNAMAZO_LOCAL: {e}"),
+                        }
+                    }
+                    if let Some((i, bw)) = self.demo.as_ref().and_then(|d| d.local_show) {
+                        self.local.selected = Some(i);
+                        self.local.always_overlay = true;
+                        if bw {
+                            self.local.overlay = local::OverlayMode::Bw;
+                        }
+                    }
                     self.history = History::new(tr("history.open"), self.set.clone());
                     self.changed();
+                }
+                Done::Base { image, id } => {
+                    self.base = Some((image, id));
                 }
                 Done::OpenFailed(e) => {
                     self.busy = None;
@@ -673,6 +741,14 @@ impl DynamazoApp {
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.text_edit_focused() {
             return;
+        }
+        // Local adjustments: Delete, M, Ctrl+C / Ctrl+V, Esc (only while a tool is armed). Hidden in full
+        // screen, so they pause there.
+        if self.doc.is_some() && !self.in_merge && !self.fullscreen && !self.dialog_open() {
+            let skip = self.prefs.skip_local_delete_confirm;
+            let e = local::keys(ctx, &mut self.set.local.list, &mut self.local, skip);
+            self.set.local.present = !self.set.local.list.is_empty();
+            self.edited(e, tr("history.local"));
         }
         let cmd = Modifiers::COMMAND;
         let shift = Modifiers::COMMAND | Modifiers::SHIFT;
@@ -934,6 +1010,7 @@ impl DynamazoApp {
 
     fn right_panel(&mut self, ui: &mut egui::Ui) {
         let to_end = self.demo.as_ref().is_some_and(|d| d.panel_end);
+        let to_local = self.demo.as_ref().is_some_and(|d| d.local_show.is_some());
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(6.0);
             let o = self.doc.as_ref();
@@ -956,9 +1033,30 @@ impl DynamazoApp {
             let enabled = self.doc.is_some();
             let mut set = self.set.clone();
             let hist = self.doc.as_ref().and_then(|o| o.histogram.as_ref());
+            let st = &mut self.local;
+            let mut asks = local::LocalOut::default();
             let out = ui
-                .add_enabled_ui(enabled, |ui| panel::settings(ui, &mut set, hist))
+                .add_enabled_ui(enabled, |ui| {
+                    panel::settings(ui, &mut set, hist, |ui, set| {
+                        asks = local::section(ui, &mut set.local, st, enabled);
+                        if to_local {
+                            ui.scroll_to_cursor(Some(egui::Align::Center));
+                        }
+                        (asks.edit, asks.label.clone())
+                    })
+                })
                 .inner;
+            if asks.import_mask {
+                self.import_mask();
+            }
+            if let Some(m) = asks.ai_want {
+                self.ai.want(m);
+            }
+            if asks.ai_cancel {
+                if let Some(d) = &self.ai.download {
+                    d.cancel();
+                }
+            }
             if out.edit.changed && set != self.set {
                 self.set = set;
                 self.changed();
@@ -998,6 +1096,162 @@ impl DynamazoApp {
             self.hover = out.hover;
             self.hover_moved = Instant::now();
         }
+        // Local adjustments on the picture.
+        let (Some(o), Some((clip, image))) = (&self.doc, out.after) else {
+            return;
+        };
+        let full = [o.doc.scene.w, o.doc.scene.h];
+        let geo = ImageGeo { image, clip, full };
+        let click = out
+            .click
+            .map(|p| [p.x / full[0] as f32, p.y / full[1] as f32]);
+        let base = self.base.clone();
+        let e = local::on_image(
+            ui,
+            geo,
+            &mut self.set.local,
+            &mut self.local,
+            click,
+            base.as_ref().map(|(i, id)| (&**i, *id)),
+        );
+        self.edited(e, tr("history.local"));
+    }
+
+    /// "Import mask…": a greyscale picture becomes a local adjustment.
+    fn import_mask(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter(tr("dialog.images"), &["png", "tif", "tiff", "jpg", "jpeg"])
+            .pick_file()
+        else {
+            return;
+        };
+        match azo_io::load(&path) {
+            Ok(img) => {
+                let mask = azo_core::local::mask::mask_from_image(&img.image);
+                let name = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let l = &mut self.set.local;
+                let a = dynamazo_core::local::LocalAdj::new(
+                    local::next_name(&l.list, azo_core::settings::LocalTool::Imported),
+                    azo_core::settings::LocalShape::Imported { name, mask },
+                );
+                l.list.push(a);
+                l.present = true;
+                self.local.selected = Some(l.list.len() - 1);
+                self.edited(
+                    Edit {
+                        changed: true,
+                        committed: true,
+                        dragging: false,
+                    },
+                    tr("history.local"),
+                );
+            }
+            Err(e) => self.toast(trf("toast.import_mask_failed", &[&format!("{e:#}")]), true),
+        }
+    }
+
+    /// AI masks: take finished results, start the next one, keep the section's status current.
+    fn ai_tick(&mut self) {
+        if let Some((_, r)) = self.ai.poll_download() {
+            match r {
+                Ok(()) => self.toast(tr("ai.downloaded"), false),
+                Err(e) => self.toast(trf("ai.download_failed", &[&e]), true),
+            }
+        }
+        for d in self.ai.poll() {
+            if let Some(e) = d.error() {
+                let msg = trf("ai.failed", &[&e]);
+                self.toast(msg, true);
+                continue;
+            }
+            if d.image_id() == self.pic {
+                // Every History step holding the same clicks gets the mask too (undo keeps it).
+                self.history.patch(|s| crate::ai::apply(s, &d));
+                if crate::ai::apply(&mut self.set, &d) {
+                    self.changed();
+                }
+            }
+        }
+        if let Some((img, _)) = self.base.clone() {
+            let id = self.pic;
+            if self.ai.fill_cached_depth(&mut self.set, id) {
+                let ai = &self.ai;
+                self.history.patch(|s| ai.fill_cached_depth(s, id));
+                self.changed();
+            }
+            self.ai.request(&self.set, id, &img);
+        }
+        self.local.ai = self.ai.status(&self.set);
+        if self.local.ai.working || self.local.ai.downloading.is_some() {
+            self.ctx.request_repaint_after(Duration::from_millis(150));
+        }
+    }
+
+    /// Is a question with buttons showing? Then the local adjustment keys pause.
+    fn dialog_open(&self) -> bool {
+        self.ai.ask.is_some() || self.local.confirm_delete.is_some() || self.show_about
+    }
+
+    /// "Download an AI model?"
+    fn ai_window(&mut self, ctx: &egui::Context) {
+        let Some(m) = self.ai.ask else { return };
+        // The screenshot mode never downloads anything.
+        if self.demo.is_some() {
+            self.ai.decline(m);
+            return;
+        }
+        let f = m.file();
+        let tool = match m {
+            crate::ai::Model::Segment => tr("ai.tool_segment"),
+            crate::ai::Model::Depth => tr("ai.tool_depth"),
+        };
+        let text = trf(
+            "ai.ask_text",
+            &[
+                &tool,
+                &f.file,
+                &format!("{:.0}", f.size as f64 / 1e6),
+                &f.license,
+                &self.ai.dir().display(),
+            ],
+        );
+        let mut answer = None;
+        let (enter, esc) = azo_ui::widgets::dialog_keys(ctx);
+        egui::Window::new(tr("ai.ask_title"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.label(text);
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if azo_ui::widgets::default_button(ui, tr("ai.ask_yes"), enter) {
+                        answer = Some(true);
+                    }
+                    if azo_ui::widgets::cancel_button(ui, tr("ai.ask_no"), esc) {
+                        answer = Some(false);
+                    }
+                });
+            });
+        match answer {
+            Some(true) => self.ai.start_download(m),
+            Some(false) => self.ai.decline(m),
+            None => {}
+        }
+    }
+
+    /// The question before deleting a local adjustment.
+    fn local_confirm(&mut self, ctx: &egui::Context) {
+        let (e, dont_ask) = local::confirm_window(ctx, &mut self.set.local.list, &mut self.local);
+        if dont_ask {
+            self.prefs.skip_local_delete_confirm = true;
+            self.save_prefs();
+        }
+        self.edited(e, tr("history.local"));
     }
 
     fn toasts(&mut self, ctx: &egui::Context) {
@@ -1135,7 +1389,10 @@ impl DynamazoApp {
                     || self.fullscreen
                     || o.loupe.as_ref().is_some_and(|t| t.gen == self.gen);
                 let thumbs_ok = self.left.complete();
-                if (tile_ok && loupe_ok && thumbs_ok && d.frames > 10) || d.frames > 3000 {
+                // The mask overlay needs the image the masks are measured on.
+                let base_ok = d.local_show.is_none() || self.base.is_some();
+                if (tile_ok && loupe_ok && thumbs_ok && base_ok && d.frames > 10) || d.frames > 3000
+                {
                     self.demo = Some(d);
                     self.take_screenshot(ctx);
                     return;
@@ -1162,6 +1419,9 @@ impl eframe::App for DynamazoApp {
         self.demo_tick(ctx);
         self.shortcuts(ctx);
         self.merge_tick();
+        if self.doc.is_some() && !self.in_merge {
+            self.ai_tick();
+        }
         let down = ctx.input(|i| i.pointer.any_down());
         self.schedule(down);
         let waiting = self.doc.as_ref().is_some_and(|o| o.shown_gen != self.gen)
@@ -1222,6 +1482,8 @@ impl eframe::App for DynamazoApp {
             }
         }
         egui::CentralPanel::no_frame().show(ui, |ui| self.image_view(ui));
+        self.ai_window(&ctx);
+        self.local_confirm(&ctx);
         self.find_ui(&ctx);
         self.about(&ctx);
         self.toasts(&ctx);
@@ -1293,4 +1555,56 @@ impl DynamazoApp {
             self.start_merge(paths, None);
         }
     }
+}
+
+/// Local adjustments for the screenshot mode: entries separated by `;`, each `kind@x,y` followed by
+/// `:key=value` pairs. Kinds: `point`, `line` (handle 0.15 below), `lum` (x = middle tone) and `color`
+/// (x = hue in degrees). Keys: the local sliders (`exposure`, `contrast`, …), `size`, `opacity`.
+fn demo_locals(text: &str) -> Result<Vec<dynamazo_core::local::LocalAdj>, String> {
+    use azo_core::settings::LocalShape;
+    use dynamazo_core::local::{LocalAdj, LOCAL_KEYS};
+    let mut out = Vec::new();
+    for entry in text.split(';').map(str::trim).filter(|e| !e.is_empty()) {
+        let mut parts = entry.split(':');
+        let head = parts.next().unwrap_or_default();
+        let (kind, at) = head.split_once('@').ok_or(format!("no place in {head}"))?;
+        let nums: Vec<f32> = at
+            .split(',')
+            .map(|v| v.trim().parse().map_err(|_| format!("not a number: {v}")))
+            .collect::<Result<_, _>>()?;
+        let xy = [nums[0], nums.get(1).copied().unwrap_or(0.5)];
+        let shape = match kind {
+            "point" => LocalShape::point(xy),
+            "line" => LocalShape::Line {
+                center: xy,
+                handle: [xy[0], xy[1] + 0.15],
+            },
+            "lum" => LocalShape::luminosity(xy[0]),
+            "color" => LocalShape::color(xy[0]),
+            _ => return Err(format!("unknown kind {kind}")),
+        };
+        let mut a = LocalAdj::new(format!("{kind} {}", out.len() + 1), shape);
+        for kv in parts.flat_map(|p| p.split(',')) {
+            let (k, v) = kv.split_once('=').ok_or(format!("no value in {kv}"))?;
+            let v: f32 = v.trim().parse().map_err(|_| format!("not a number: {v}"))?;
+            match k.trim() {
+                "size" => {
+                    if let LocalShape::Point { size, .. } = &mut a.shape {
+                        *size = v;
+                    }
+                }
+                "opacity" => a.opacity = v,
+                k => {
+                    let i = LOCAL_KEYS
+                        .iter()
+                        .position(|n| *n == k)
+                        .ok_or(format!("unknown key {k}"))?;
+                    *a.values.get_mut(i) = v;
+                }
+            }
+        }
+        a.clamp();
+        out.push(a);
+    }
+    Ok(out)
 }

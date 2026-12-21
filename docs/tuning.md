@@ -85,3 +85,26 @@ Where the code differs from the first design, or a constant was chosen by lookin
 - **Last Edits** are recorded when a picture is exported and show the exported file name and the date (UTC).
 - "01 Balanced" is applied to every new merge; a single photo opens with the default settings.
 
+
+## Local adjustments (phase 7)
+- **Where masks are measured:** on the default rendering of the preview (default settings with the picture's
+  white balance, no local adjustments). Masks therefore stay put while any slider moves; they are measured again
+  only when an adjustment is placed, moved, reshaped, or its selection or white balance changes. Reference colours
+  of control points are measured once on the preview and reused for sharp parts and the export, so all three agree.
+- **Combination:** where adjustments overlap, their changes are averaged by mask weight, `Δ = Σ w·v / max(1, Σ w)`,
+  as in the sister apps. A neutral adjustment (Alt-click, all changes 0) therefore protects its area.
+- **How each local slider acts** (−100..100, added to the global value):
+  - Exposure shifts the input of the tone curve by up to ±4 EV, like the global slider.
+  - Method Strength (±100 points of the 0–100 % slider) and Structure change the local share and the detail
+    strength per pixel. The middle-tone contrast and shadow change of the method stay global (they live in the
+    curve).
+  - Saturation scales the colour, Temperature and Tint change the channel gains, both per pixel.
+  - Contrast, Blacks and Whites work on the encoded brightness after the display curve *(tune)*: contrast is an
+    S-curve with slope `1 + 0.5·c` in the middle; Blacks and Whites move the ends by up to `0.25·(1−v)⁴` and
+    `0.25·v⁴`. Black and white stay in place and tones keep their order.
+- **Speed at 1600 px** (`cargo run --release -p dynamazo-core --example local_time`): 28 ms without local
+  adjustments; with four adjustments measuring the masks takes about 50 ms once, each slider move about 49 ms.
+- **Presets and Last Edits** never store local adjustments and leave the picture's own in place when applied;
+  snapshots and the history restore them.
+- **AI masks** (object, area, depth) use the models shared by all azo apps in `<data dir>/azo/models`; they are
+  downloaded only after the user agrees. The models look at the default rendering of the preview.

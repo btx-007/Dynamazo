@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 /// All sliders except Method Strength.
 pub const SLIDER: (f32, f32) = (-100.0, 100.0);
 pub const STRENGTH: (f32, f32) = (0.0, 100.0);
+/// The sliders of a local adjustment: changes added to the global ones.
+pub const LOCAL: Range = Range::new(-100.0, 100.0, 0.0);
 /// Exposure at slider value 100, in EV.
 pub const EXPOSURE_EV: f32 = 4.0;
 /// Graduated filter: Upper and Lower (100 = 2 EV), Blend, Shift and Rotation.
@@ -135,6 +137,8 @@ pub struct Develop {
     pub vignette: Vignette,
     pub levels: Levels,
     pub curves: Curves,
+    /// Local adjustments (control points, lines, polygons, range and AI masks).
+    pub local: crate::local::Locals,
 }
 
 impl Default for Develop {
@@ -159,6 +163,7 @@ impl Default for Develop {
             vignette: Vignette::default(),
             levels: Levels::default(),
             curves: Curves::default(),
+            local: Default::default(),
         }
     }
 }
@@ -214,6 +219,9 @@ impl Develop {
             (&mut l.highlights, LEVELS_HIGHLIGHTS),
         ] {
             fix(v, (r.min, r.max), r.default);
+        }
+        for a in &mut self.local.list {
+            a.clamp();
         }
         self
     }

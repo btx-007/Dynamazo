@@ -78,6 +78,14 @@ impl LeftState {
     }
 }
 
+/// A snapshot restores the whole state, local adjustments included (even none): marked by `present`.
+/// Presets and Last Edits leave it unset, so the picture keeps its own local adjustments.
+fn whole(s: &Develop) -> Develop {
+    let mut s = s.clone();
+    s.local.present = true;
+    s
+}
+
 /// What the user asked for in the panel.
 pub enum LeftAsk {
     /// Use these settings; `key` is set for a preset.
@@ -245,7 +253,7 @@ fn cell(
             let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
             p.image(tex.id(), r, uv, Color32::WHITE);
         }
-        let selected = s == current;
+        let selected = *s == crate::library::look(current);
         if selected || resp.hovered() {
             let c = if selected {
                 YELLOW
@@ -396,12 +404,12 @@ fn snapshots(
     for (i, s) in snaps.list.iter().enumerate() {
         let r = ui.add(egui::Label::new(&s.name).sense(Sense::click()).truncate());
         if has_doc && r.hovered() {
-            out.hover = Some(s.settings.clone());
+            out.hover = Some(whole(&s.settings));
         }
         if has_doc && r.clicked() {
             out.asks.push(LeftAsk::Apply {
                 label: s.name.clone(),
-                set: Box::new(s.settings.clone()),
+                set: Box::new(whole(&s.settings)),
                 key: None,
             });
         }

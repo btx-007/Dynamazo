@@ -6,10 +6,13 @@
 //! so both look the same.
 
 use anyhow::Result;
-use azo_core::image::{ImageF32, Region};
+use azo_core::filters::Canvas;
+use azo_core::image::{GrayF32, ImageF32, Region};
+use azo_core::local::mask::MaskSource;
 use crossbeam_channel::{Receiver, Sender};
+use dynamazo_core::local::{self, MaskKey, RefColor};
 use dynamazo_core::screen::{srgb8, Histogram};
-use dynamazo_core::{render, render_region, Develop, Layers, SceneStats, Source};
+use dynamazo_core::{render, render_region_with, render_with, Develop, Layers, SceneStats, Source};
 use dynamazo_merge::find::{find_series, Found};
 use dynamazo_merge::series::{name, open_single};
 use dynamazo_merge::{Frame, MergeOptions, Series};
@@ -173,6 +176,34 @@ pub enum Done {
         key: String,
         image: Rgb,
     },
+    /// The default rendering of the preview (linear): what the masks are measured on. `id` changes with it.
+    Base {
+        image: Arc<ImageF32>,
+        id: u64,
+    },
+}
+
+/// The default rendering of the preview and the white balance it was made with.
+struct Base {
+    wb: (f32, f32),
+    image: Arc<ImageF32>,
+    id: u64,
+}
+
+/// Masks of the local adjustments on the preview, with the reference colours they were measured with
+/// (sharp parts and exports use the same colours).
+struct Masks {
+    key: MaskKey,
+    refs: Vec<RefColor>,
+    masks: Vec<(usize, GrayF32)>,
+}
+
+/// Masks of a sharp part.
+struct PartMasks {
+    purpose: Purpose,
+    region: Region,
+    key: MaskKey,
+    masks: Vec<(usize, GrayF32)>,
 }
 
 /// Layers and the white balance they were made with.
@@ -197,6 +228,12 @@ struct State {
     full: Option<Cached>,
     /// The picture at thumbnail size and its layers.
     small: Option<(ImageF32, Cached)>,
+    base: Option<Base>,
+    /// Last base id sent to the window.
+    base_sent: u64,
+    base_count: u64,
+    masks: Option<Masks>,
+    part_masks: Vec<PartMasks>,
 }
 
 fn wb(s: &Develop) -> (f32, f32) {
@@ -225,6 +262,83 @@ impl State {
             });
         }
         &self.full.as_ref().unwrap().layers
+    }
+
+    /// The default rendering of the preview for the white balance of `set`.
+    fn base(&mut self, doc: &Doc, set: &Develop) -> Arc<ImageF32> {
+        if self.base.as_ref().is_none_or(|b| b.wb != wb(set)) {
+            let l = self.preview_layers(doc, set);
+            let image = Arc::new(local::mask_image(&doc.preview, l, set, None).0);
+            self.base_count += 1;
+            self.base = Some(Base {
+                wb: wb(set),
+                image,
+                id: self.base_count,
+            });
+        }
+        self.base.as_ref().unwrap().image.clone()
+    }
+
+    /// The local changes for the preview (`None` when there are none). Masks are only measured again
+    /// when an adjustment's place or selection changes, not while its sliders move.
+    fn preview_fields(&mut self, doc: &Doc, set: &Develop) -> Option<local::Fields> {
+        if !local::active(set) {
+            return None;
+        }
+        let key = local::mask_key(set);
+        if self.masks.as_ref().is_none_or(|m| m.key != key) {
+            let base = self.base(doc, set);
+            let l = self.preview_layers(doc, set);
+            let mut refs = local::refs(&doc.preview, l, set);
+            let mut ms = MaskSource::new(&base, Canvas::whole(base.w, base.h));
+            let masks = local::masks(set, &mut ms, &mut refs);
+            self.masks = Some(Masks { key, refs, masks });
+        }
+        local::fields(set, &self.masks.as_ref().unwrap().masks)
+    }
+
+    /// Reference colours measured on the preview.
+    fn refs(&mut self, doc: &Doc, set: &Develop) -> Vec<RefColor> {
+        let _ = self.preview_fields(doc, set);
+        self.masks
+            .as_ref()
+            .map(|m| m.refs.clone())
+            .unwrap_or_default()
+    }
+
+    /// The local changes for a sharp part of the full picture.
+    fn part_fields(
+        &mut self,
+        doc: &Doc,
+        set: &Develop,
+        purpose: Purpose,
+        region: Region,
+    ) -> Option<local::Fields> {
+        if !local::active(set) {
+            return None;
+        }
+        let key = local::mask_key(set);
+        let cached = self
+            .part_masks
+            .iter()
+            .position(|m| m.purpose == purpose && m.region == region && m.key == key);
+        let i = match cached {
+            Some(i) => i,
+            None => {
+                let mut refs = self.refs(doc, set);
+                let l = self.full_layers(doc, set);
+                let masks = local::masks_for(&doc.scene, l, set, Some(region), &mut refs);
+                self.part_masks.retain(|m| m.purpose != purpose);
+                self.part_masks.push(PartMasks {
+                    purpose,
+                    region,
+                    key,
+                    masks,
+                });
+                self.part_masks.len() - 1
+            }
+        };
+        local::fields(set, &self.part_masks[i].masks)
     }
 
     /// The picture at thumbnail size with `set`; brightness measured on the preview, as for the full picture.
@@ -310,9 +424,13 @@ fn run(st: &mut State, jobs: Vec<Job>) -> Vec<Done> {
                     tile = None;
                     loupe = None;
                     thumbs.clear();
-                    st.preview = None;
-                    st.small = None;
-                    st.full = None;
+                    let session = st.session.take();
+                    *st = State {
+                        session,
+                        base_count: st.base_count,
+                        base_sent: st.base_sent,
+                        ..State::default()
+                    };
                     st.doc = Some(d);
                 }
             }
@@ -341,8 +459,12 @@ fn run(st: &mut State, jobs: Vec<Job>) -> Vec<Done> {
     if let Some(paths) = open {
         // The merge window's series stays for "Back to merge".
         let session = st.session.take();
-        *st = State::default();
-        st.session = session;
+        *st = State {
+            session,
+            base_count: st.base_count,
+            base_sent: st.base_sent,
+            ..State::default()
+        };
         match open_doc(paths) {
             Ok(doc) => {
                 let original = Rgb::of(&doc.preview_original);
@@ -356,8 +478,12 @@ fn run(st: &mut State, jobs: Vec<Job>) -> Vec<Done> {
         return out;
     };
     for (set, path) in exports {
+        let mut refs = st.refs(&doc, &set);
         let l = st.full_layers(&doc, &set);
-        let img = render(&doc.scene, l, &set);
+        let f = local::active(&set)
+            .then(|| local::fields_for(&doc.scene, l, &set, None, &mut refs))
+            .flatten();
+        let img = render_with(&doc.scene, l, &set, f.as_ref());
         out.push(
             match azo_io::save(&path, &img, azo_io::SaveOptions::default()) {
                 Ok(()) => Done::Exported(path),
@@ -367,9 +493,11 @@ fn run(st: &mut State, jobs: Vec<Job>) -> Vec<Done> {
     }
     if let Some((gen, set)) = preview {
         let t = Instant::now();
+        st.base(&doc, &set);
+        let f = st.preview_fields(&doc, &set);
         let l = st.preview_layers(&doc, &set);
         let stats = l.stats;
-        let img = render(&doc.preview, l, &set);
+        let img = render_with(&doc.preview, l, &set, f.as_ref());
         let image = Rgb::of(&img);
         let histogram = Histogram::of(&image.px);
         out.push(Done::Preview {
@@ -388,8 +516,9 @@ fn run(st: &mut State, jobs: Vec<Job>) -> Vec<Done> {
         if region.w == 0 || region.h == 0 {
             continue;
         }
+        let f = st.part_fields(&doc, &set, purpose, region);
         let l = st.full_layers(&doc, &set);
-        let mut after = render_region(&doc.scene, l, &set, region);
+        let mut after = render_region_with(&doc.scene, l, &set, region, f.as_ref());
         let mut before = crop(&doc.original, region);
         if scale < 0.999 {
             let edge = (region.w.max(region.h) as f32 * scale).ceil().max(1.0) as u32;
@@ -407,6 +536,15 @@ fn run(st: &mut State, jobs: Vec<Job>) -> Vec<Done> {
     for (pic, key, set) in thumbs {
         let image = Rgb::of(&st.thumb(&doc, &set));
         out.push(Done::Thumb { pic, key, image });
+    }
+    if let Some(b) = &st.base {
+        if b.id != st.base_sent {
+            st.base_sent = b.id;
+            out.push(Done::Base {
+                image: b.image.clone(),
+                id: b.id,
+            });
+        }
     }
     out
 }
@@ -674,8 +812,81 @@ mod tests {
             })
             .collect();
         let out = run(&mut st, jobs);
-        assert_eq!(out.len(), 1);
+        assert_eq!(out.len(), 2);
         assert!(matches!(out[0], Done::Preview { gen: 5, .. }));
+        // The image the masks are measured on goes to the window once.
+        assert!(matches!(out[1], Done::Base { id: 1, .. }));
+        let out = run(&mut st, vec![Job::Preview { gen: 6, set }]);
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn local_masks_stay_while_sliders_move() {
+        use azo_core::settings::LocalShape;
+        use dynamazo_core::local::LocalAdj;
+        let mut st = State {
+            doc: Some(doc()),
+            ..Default::default()
+        };
+        let mut set = Develop::default();
+        set.local
+            .list
+            .push(LocalAdj::new("p".into(), LocalShape::point([0.5, 0.5])));
+        set.local.list[0].values.exposure = 30.0;
+        let image = |out: Vec<Done>| match out.into_iter().next() {
+            Some(Done::Preview { image, .. }) => image.px,
+            _ => panic!("no preview"),
+        };
+        let a = image(run(
+            &mut st,
+            vec![Job::Preview {
+                gen: 1,
+                set: set.clone(),
+            }],
+        ));
+        let key = st.masks.as_ref().unwrap().key.clone();
+        set.local.list[0].values.exposure = 80.0;
+        set.exposure = 20.0;
+        let b = image(run(
+            &mut st,
+            vec![Job::Preview {
+                gen: 2,
+                set: set.clone(),
+            }],
+        ));
+        assert_ne!(a, b);
+        assert_eq!(st.masks.as_ref().unwrap().key, key, "same masks");
+        assert_eq!(st.base_count, 1);
+        // Moving the point measures again.
+        if let LocalShape::Point { center, .. } = &mut set.local.list[0].shape {
+            center[0] = 0.3;
+        }
+        run(
+            &mut st,
+            vec![Job::Preview {
+                gen: 3,
+                set: set.clone(),
+            }],
+        );
+        assert_ne!(st.masks.as_ref().unwrap().key, key);
+        // A sharp part uses the same adjustment.
+        let out = run(
+            &mut st,
+            vec![Job::Region {
+                gen: 3,
+                set,
+                region: Region {
+                    x: 0,
+                    y: 0,
+                    w: 64,
+                    h: 64,
+                },
+                scale: 1.0,
+                purpose: Purpose::Tile,
+            }],
+        );
+        assert!(matches!(out[0], Done::Region { .. }));
+        assert_eq!(st.part_masks.len(), 1);
     }
 
     #[test]

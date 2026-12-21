@@ -13,6 +13,7 @@ path = "src/main.rs"
 azo-core = { workspace = true, features = ["std"] }
 azo-io = { workspace = true }
 azo-ui = { workspace = true }
+azo-ai = { workspace = true }
 dynamazo-core = { workspace = true }
 dynamazo-merge = { workspace = true }
 anyhow = { workspace = true }

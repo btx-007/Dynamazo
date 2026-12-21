@@ -3,10 +3,12 @@
 //! `dynamazo [photo…]`: one photo opens on its own; several photos of one scene are merged.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod ai;
 mod app;
 mod i18n;
 mod left;
 mod library;
+mod local;
 mod merge;
 mod panel;
 mod prefs;

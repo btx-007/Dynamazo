@@ -18,6 +18,7 @@ license = "Apache-2.0"
 azo-core = { path = "../Silverazo/crates/azo-core", default-features = false }
 azo-io = { path = "../Silverazo/crates/azo-io" }
 azo-ui = { path = "../Silverazo/crates/azo-ui" }
+azo-ai = { path = "../Silverazo/crates/azo-ai" }
 dynamazo-core = { path = "crates/dynamazo-core" }
 dynamazo-raw = { path = "crates/dynamazo-raw" }
 dynamazo-merge = { path = "crates/dynamazo-merge" }
@@ -38,6 +39,8 @@ opt-level = 3
 [profile.dev.package.dynamazo-merge]
 opt-level = 3
 [profile.dev.package.azo-ui]
+opt-level = 3
+[profile.dev.package.azo-ai]
 opt-level = 3
 [profile.dev.package.azo-core]
 opt-level = 3

@@ -4,6 +4,7 @@
 //! One curve compresses the base and carries the tonality sliders; details are added back with their own
 //! strength. A display curve with toe and shoulder ends the chain. Colours follow the brightness.
 
+use crate::local::{self as loc, Fields};
 use crate::settings::{Depth, Detail, Develop, Drama, EXPOSURE_EV, GRAD_EV};
 use alloc::vec::Vec;
 use azo_core::blur::{guided_filter, radius_px};
@@ -85,10 +86,15 @@ pub struct Layers {
 
 /// Channel factors for Temperature (+ warmer) and Tint (+ magenta); grey keeps its brightness.
 fn white_balance(s: &Develop) -> [f32; 3] {
-    if s.temperature == 0.0 && s.tint == 0.0 {
+    wb_gains(s.temperature / 100.0, s.tint / 100.0)
+}
+
+/// Channel gains of temperature `t` and tint `m` (-1..1), normalised so brightness stays.
+#[inline]
+fn wb_gains(t: f32, m: f32) -> [f32; 3] {
+    if t == 0.0 && m == 0.0 {
         return [1.0; 3];
     }
-    let (t, m) = (s.temperature / 100.0, s.tint / 100.0);
     let g = [exp2(0.4 * t), exp2(-0.3 * m), exp2(-0.5 * t)];
     let l = luma709(g);
     g.map(|v| v / l)
@@ -159,9 +165,33 @@ struct Method {
     mid: f32,
     /// Change of the shadows in EV.
     shadow: f32,
+    /// Local share and extra detail strength at strength 1 without Structure, so a local adjustment can
+    /// change Method Strength and Structure per pixel.
+    unit_local: f32,
+    unit_extra: [f32; 3],
+}
+
+/// Extra detail strength from Structure (`t` = -1..1) *(tune)*.
+#[inline]
+fn structure_gain(t: f32) -> [f32; 3] {
+    if t > 0.0 {
+        [0.9 * t, 0.9 * t, 0.2 * t]
+    } else {
+        [0.6 * t, 0.5 * t, 0.1 * t]
+    }
 }
 
 impl Method {
+    /// Local share and extra detail strength at strength `k` (0..2) and structure `t` (-1..1).
+    #[inline]
+    fn at(&self, k: f32, t: f32) -> (f32, [f32; 3]) {
+        let s = structure_gain(t);
+        (
+            clamp01(self.unit_local * k),
+            core::array::from_fn(|i| (self.unit_extra[i] * k + s[i]).max(-1.0)),
+        )
+    }
+
     fn new(s: &Develop) -> Self {
         let k = s.method_strength / 50.0;
         // Local share, and extra strength of large structures *(tune)*.
@@ -188,23 +218,21 @@ impl Method {
             Drama::Crisp => (0.55, 1.2, 0.3, 1.5),
             Drama::Rough => (0.6, 2.0, -0.8, 2.2),
         };
-        let t = s.structure / 100.0;
-        let structure = if t > 0.0 {
-            [0.9 * t, 0.9 * t, 0.2 * t]
-        } else {
-            [0.6 * t, 0.5 * t, 0.1 * t]
-        };
         let m = [
             detail[0] * d1,
             detail[1] + 0.3 * large,
             detail[2] * d3 + large,
         ];
-        Self {
-            local: clamp01(local * k),
-            extra: core::array::from_fn(|i| ((m[i] - 1.0) * k + structure[i]).max(-1.0)),
+        let mut me = Self {
+            local: 0.0,
+            extra: [0.0; 3],
             mid: mid * k,
             shadow: shadow * k,
-        }
+            unit_local: local,
+            unit_extra: m.map(|v| v - 1.0),
+        };
+        (me.local, me.extra) = me.at(k, s.structure / 100.0);
+        me
     }
 }
 
@@ -351,17 +379,57 @@ struct Pass<'a> {
     shift: f32,
     color: f32,
     finish: Option<Finish>,
+    /// Local adjustments: per-pixel slider changes of the rendered part (row width `w`).
+    local: Option<LocalPass<'a>>,
+}
+
+/// The global values local changes are added to.
+struct LocalPass<'a> {
+    f: &'a Fields,
+    w: usize,
+    /// Method strength as a factor 0..2, structure -1..1, temperature and tint -1..1.
+    k: f32,
+    t: f32,
+    temp: f32,
+    tint: f32,
+    /// 1 + saturation, and the colour factor that multiplies it.
+    sat: f32,
+    color_unit: f32,
+}
+
+/// How strongly local Contrast, Blacks and Whites act on the encoded brightness *(tune)*.
+const LOCAL_CONTRAST: f32 = 0.5;
+const LOCAL_ENDS: f32 = 0.25;
+
+/// Local Contrast `c`, Blacks `b` and Whites `wh` (-1..1) on linear brightness `y`. Each keeps black and
+/// white in place and the tones in order.
+#[inline]
+fn local_tone(y: f32, c: f32, b: f32, wh: f32) -> f32 {
+    let mut v = sqrtf(y.max(0.0));
+    if c != 0.0 {
+        v += c * LOCAL_CONTRAST * (v - 0.5) * 4.0 * v * (1.0 - v);
+    }
+    if b != 0.0 {
+        let u = 1.0 - v;
+        v += b * LOCAL_ENDS * u * u * u * u;
+    }
+    if wh != 0.0 {
+        v += wh * LOCAL_ENDS * v * v * v * v;
+    }
+    let v = clamp01(v);
+    v * v
 }
 
 impl<'a> Pass<'a> {
-    /// `canvas` places the pixels being rendered on the whole picture.
+    /// `canvas` places the pixels being rendered on the whole picture; `fields` holds the local changes
+    /// of exactly these `w`×`h` pixels.
     fn new(
         scene: &'a ImageF32,
         l: &'a Layers,
         set: &Develop,
         canvas: Canvas,
-        w: usize,
-        h: usize,
+        (w, h): (usize, usize),
+        fields: Option<&'a Fields>,
     ) -> Self {
         let set = set.clone().clamped();
         let m = Method::new(&set);
@@ -377,7 +445,23 @@ impl<'a> Pass<'a> {
             Source::Scene => COLOR,
             Source::Photo => 1.0,
         };
-        let color = (1.0 + set.saturation / 100.0) * own * follow;
+        let sat = 1.0 + set.saturation / 100.0;
+        let color = sat * own * follow;
+        let local = fields
+            .filter(|f| {
+                f.d.iter()
+                    .any(|d| d.as_ref().is_some_and(|v| v.len() == w * h))
+            })
+            .map(|f| LocalPass {
+                f,
+                w,
+                k: set.method_strength / 50.0,
+                t: set.structure / 100.0,
+                temp: set.temperature / 100.0,
+                tint: set.tint / 100.0,
+                sat,
+                color_unit: own * follow,
+            });
         Self {
             scene,
             l,
@@ -387,45 +471,108 @@ impl<'a> Pass<'a> {
             shift,
             color,
             finish: Finish::new(&set, canvas, w, h),
+            local,
         }
     }
 
     /// Pixel `i` of the scene, which is pixel (`x`, `y`) of the rendered part.
     #[inline]
     fn pixel(&self, i: usize, x: usize, y: usize) -> [f32; 3] {
-        let p = self.tone(i);
+        let p = match &self.local {
+            None => self.tone(i),
+            Some(lp) => self.tone_local(i, lp, y * lp.w + x),
+        };
         match &self.finish {
             Some(f) => f.apply(p, x, y),
             None => p,
         }
     }
 
+    /// Brightness in EV before the display curve.
     #[inline]
-    fn tone(&self, i: usize) -> [f32; 3] {
-        let (l, m) = (self.l, &self.m);
+    fn ev(&self, i: usize, local: f32, extra: [f32; 3], shift: f32) -> f32 {
+        let l = self.l;
         let (x, b) = (l.x.data[i], l.smooth[2].data[i]);
         let (s1, s2) = (l.smooth[0].data[i], l.smooth[1].data[i]);
         let d = [x - s1, s1 - s2, s2 - b];
         let all = x - b;
-        let mut ev = self.curve.at(b + (1.0 - m.local) * all + self.shift) + m.local * all;
+        let mut ev = self.curve.at(b + (1.0 - local) * all + shift) + local * all;
         let calm = smooth(NOISE.0, NOISE.1, b);
         for c in 0..3 {
-            let k = if m.extra[c] > 0.0 { calm } else { 1.0 };
-            ev += m.extra[c] * k * soft(d[c], DETAIL_LIMIT[c]);
+            let k = if extra[c] > 0.0 { calm } else { 1.0 };
+            ev += extra[c] * k * soft(d[c], DETAIL_LIMIT[c]);
         }
-        let (s, g) = (self.scene.data[i], l.gains);
+        ev
+    }
+
+    #[inline]
+    fn tone(&self, i: usize) -> [f32; 3] {
+        let ev = self.ev(i, self.m.local, self.m.extra, self.shift);
+        let (s, g) = (self.scene.data[i], self.l.gains);
         recolor(
             [s[0] * g[0], s[1] * g[1], s[2] * g[2]],
             self.display.at(ev),
             self.color,
         )
     }
+
+    /// [`Self::tone`] with the local changes at rendered pixel `j`.
+    #[inline]
+    fn tone_local(&self, i: usize, lp: &LocalPass, j: usize) -> [f32; 3] {
+        let f = lp.f;
+        let at = |k: usize| f.at(k, j);
+        let (local, extra) = if f.has(loc::METHOD_STRENGTH) || f.has(loc::STRUCTURE) {
+            let k = (lp.k + 2.0 * at(loc::METHOD_STRENGTH)).clamp(0.0, 2.0);
+            let t = (lp.t + at(loc::STRUCTURE)).clamp(-1.0, 1.0);
+            self.m.at(k, t)
+        } else {
+            (self.m.local, self.m.extra)
+        };
+        let ev = self.ev(
+            i,
+            local,
+            extra,
+            self.shift + at(loc::EXPOSURE) * EXPOSURE_EV,
+        );
+        let mut y = self.display.at(ev);
+        let (c, b, wh) = (at(loc::CONTRAST), at(loc::BLACKS), at(loc::WHITES));
+        if c != 0.0 || b != 0.0 || wh != 0.0 {
+            y = local_tone(y, c, b, wh);
+        }
+        let g = if f.has(loc::TEMPERATURE) || f.has(loc::TINT) {
+            wb_gains(
+                (lp.temp + at(loc::TEMPERATURE)).clamp(-1.0, 1.0),
+                (lp.tint + at(loc::TINT)).clamp(-1.0, 1.0),
+            )
+        } else {
+            self.l.gains
+        };
+        let color = if f.has(loc::SATURATION) {
+            (lp.sat + at(loc::SATURATION)).max(0.0) * lp.color_unit
+        } else {
+            self.color
+        };
+        let s = self.scene.data[i];
+        recolor([s[0] * g[0], s[1] * g[1], s[2] * g[2]], y, color)
+    }
 }
 
 /// Develops a picture; the result is linear, 0..1. `l` must belong to `scene` and the same white balance.
+/// Local adjustments are measured and applied here; [`render_with`] takes them ready-made.
 pub fn render(scene: &ImageF32, l: &Layers, set: &Develop) -> ImageF32 {
+    let f = loc::active(set)
+        .then(|| {
+            let mut refs = loc::refs(scene, l, set);
+            loc::fields_for(scene, l, set, None, &mut refs)
+        })
+        .flatten();
+    render_with(scene, l, set, f.as_ref())
+}
+
+/// [`render`] with the local changes of the whole picture (`None` = none).
+pub fn render_with(scene: &ImageF32, l: &Layers, set: &Develop, f: Option<&Fields>) -> ImageF32 {
     let (w, h) = (scene.w as usize, scene.h as usize);
-    let pass = Pass::new(scene, l, set, Canvas::whole(scene.w, scene.h), w, h);
+    let pass = Pass::new(scene, l, set, Canvas::whole(scene.w, scene.h), (w, h), f);
     let mut out = ImageF32::new(scene.w, scene.h);
     par::for_each_chunk_mut(&mut out.data, |start, chunk| {
         for (j, p) in chunk.iter_mut().enumerate() {
@@ -436,16 +583,39 @@ pub fn render(scene: &ImageF32, l: &Layers, set: &Develop) -> ImageF32 {
     out
 }
 
+/// The canvas of region `r` (already clipped) of `scene`.
+pub(crate) fn region_canvas(scene: &ImageF32, r: Region) -> Canvas {
+    Canvas {
+        ox: r.x,
+        oy: r.y,
+        ..Canvas::whole(scene.w, scene.h)
+    }
+}
+
 /// Develops only part of a picture, for a sharp view of a zoomed-in area. Same result as cutting the region
 /// out of [`render`].
 pub fn render_region(scene: &ImageF32, l: &Layers, set: &Develop, r: Region) -> ImageF32 {
     let r = r.clip(scene.w, scene.h);
-    let canvas = Canvas {
-        ox: r.x,
-        oy: r.y,
-        ..Canvas::whole(scene.w, scene.h)
-    };
-    let pass = Pass::new(scene, l, set, canvas, r.w as usize, r.h as usize);
+    let f = loc::active(set)
+        .then(|| {
+            let mut refs = loc::refs(scene, l, set);
+            loc::fields_for(scene, l, set, Some(r), &mut refs)
+        })
+        .flatten();
+    render_region_with(scene, l, set, r, f.as_ref())
+}
+
+/// [`render_region`] with the local changes of the region (`None` = none).
+pub fn render_region_with(
+    scene: &ImageF32,
+    l: &Layers,
+    set: &Develop,
+    r: Region,
+    f: Option<&Fields>,
+) -> ImageF32 {
+    let r = r.clip(scene.w, scene.h);
+    let canvas = region_canvas(scene, r);
+    let pass = Pass::new(scene, l, set, canvas, (r.w as usize, r.h as usize), f);
     let mut out = ImageF32::new(r.w, r.h);
     let w = r.w.max(1) as usize;
     par::for_each_chunk_mut(&mut out.data, |start, chunk| {

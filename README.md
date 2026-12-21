@@ -4,7 +4,7 @@ Merges differently exposed photos of one scene into a single picture with the fu
 natural-looking image. Sister app of [Silverazo](https://github.com/btx-007/Silverazo) and
 [Colorazo](https://github.com/btx-007/Colorazo).
 
-**Status:** early development. The merge engine, tone mapping, the editor with presets and the merge window work; local adjustments, the PhotoCraft link and installers follow.
+**Status:** early development. The merge engine, tone mapping, the editor with presets and local adjustments and the merge window work; the PhotoCraft link and installers follow.
 
 ```
 dynamazo-cli info  P1.RW2 P2.RW2 P3.RW2

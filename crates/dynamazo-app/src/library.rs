@@ -70,6 +70,14 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
+/// The settings without the picture's own local adjustments: what presets and Last Edits keep.
+pub fn look(s: &Develop) -> Develop {
+    Develop {
+        local: Default::default(),
+        ..s.clone()
+    }
+}
+
 impl Library {
     pub fn path() -> PathBuf {
         crate::prefs::config_dir().join("library.json")
@@ -184,13 +192,13 @@ impl Library {
                     .iter_mut()
                     .find(|p| !p.imported && p.file.name.eq_ignore_ascii_case(n))
                     .expect("checked above");
-                p.file.settings = s.clone();
+                p.file.settings = look(s);
                 Ok(format!("u:{}", p.file.id))
             }
             NameStatus::New => {
                 let id = self.new_id();
                 self.presets.push(UserPreset {
-                    file: PresetFile::new(id.clone(), n.to_string(), s.clone()),
+                    file: PresetFile::new(id.clone(), n.to_string(), look(s)),
                     imported: false,
                 });
                 Ok(format!("u:{id}"))
@@ -203,7 +211,7 @@ impl Library {
         let id = key.strip_prefix("u:").unwrap_or(key);
         match self.presets.iter_mut().find(|p| p.file.id == id) {
             Some(p) if !p.imported => {
-                p.file.settings = s.clone();
+                p.file.settings = look(s);
                 true
             }
             _ => false,
@@ -299,6 +307,7 @@ impl Library {
 
     /// Remembers the settings of an exported picture.
     pub fn record_last_edit(&mut self, picture: &str, s: &Develop) {
+        let s = &look(s);
         self.last_edits.retain(|e| e.settings != *s);
         self.last_edits.insert(
             0,

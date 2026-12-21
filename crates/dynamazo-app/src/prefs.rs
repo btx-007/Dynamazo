@@ -12,6 +12,8 @@ pub struct Prefs {
     pub compare: CompareMode,
     pub show_loupe: bool,
     pub last_folder: Option<PathBuf>,
+    /// Delete local adjustments without asking.
+    pub skip_local_delete_confirm: bool,
 }
 
 impl Default for Prefs {
@@ -21,6 +23,7 @@ impl Default for Prefs {
             compare: CompareMode::Single,
             show_loupe: true,
             last_folder: None,
+            skip_local_delete_confirm: false,
         }
     }
 }
@@ -69,6 +72,7 @@ mod tests {
             compare: CompareMode::Split,
             show_loupe: false,
             last_folder: Some("C:/photos".into()),
+            skip_local_delete_confirm: true,
         };
         mine.save_to(&p).unwrap();
         assert_eq!(Prefs::load_from(&p), mine);

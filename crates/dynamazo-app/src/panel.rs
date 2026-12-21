@@ -239,8 +239,14 @@ fn slider_section(
     }
 }
 
-/// The develop settings.
-pub fn settings(ui: &mut Ui, set: &mut Develop, hist: Option<&Histogram>) -> PanelOut {
+/// The develop settings. `local` draws the local adjustments section between the colour and the finishing
+/// sections and returns what it changed.
+pub fn settings(
+    ui: &mut Ui,
+    set: &mut Develop,
+    hist: Option<&Histogram>,
+    local: impl FnOnce(&mut Ui, &mut Develop) -> (Edit, String),
+) -> PanelOut {
     let mut out = PanelOut::default();
     slider_section(ui, "tone", "sec.tone", TONE, set, &mut out);
     let reset = section(ui, "method", tr("sec.method"), |ui| {
@@ -279,6 +285,16 @@ pub fn settings(ui: &mut Ui, set: &mut Develop, hist: Option<&Histogram>) -> Pan
     }
     slider_section(ui, "tonality", "sec.tonality", TONALITY, set, &mut out);
     slider_section(ui, "color", "sec.color", COLOR, set, &mut out);
+    let mut local_out = (Edit::default(), String::new());
+    let reset = section(ui, "local", tr("sec.local"), |ui| {
+        local_out = local(ui, set)
+    });
+    out.add(local_out.0, &local_out.1);
+    if reset && !set.local.list.is_empty() {
+        set.local.list.clear();
+        set.local.present = false;
+        out.add(CLICK, &trf("history.reset", &[&tr("sec.local")]));
+    }
     slider_section(ui, "graduated", "sec.graduated", GRADUATED, set, &mut out);
     slider_section(ui, "vignette", "sec.vignette", VIGNETTE, set, &mut out);
     let mut curve_edit = Edit::default();
@@ -361,6 +377,7 @@ pub fn built_keys() -> Vec<String> {
             "sec.graduated",
             "sec.vignette",
             "sec.levels",
+            "sec.local",
         ]
         .map(String::from),
     );
