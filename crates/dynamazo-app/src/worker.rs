@@ -16,7 +16,7 @@ use dynamazo_core::{render, render_region_with, render_with, Develop, Layers, Sc
 use dynamazo_merge::find::{find_series, Found};
 use dynamazo_merge::series::{name, open_single};
 use dynamazo_merge::{Frame, MergeOptions, Series};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -57,7 +57,35 @@ pub struct Doc {
     pub preview: ImageF32,
     pub preview_original: ImageF32,
     pub warnings: Vec<String>,
+    /// Settings stored in a "Save and edit later" file.
+    pub settings: Option<Develop>,
 }
+
+/// What [`Job::Export`] writes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ExportKind {
+    /// The finished picture: TIFF 16, JPEG or PNG.
+    Picture,
+    /// The merged scene before tone mapping: 32-bit float TIFF or EXR.
+    Scene,
+    /// "Save and edit later": the finished picture, the scene and the settings in one TIFF.
+    EditLater,
+    /// The finished picture for a PhotoCraft layer: TIFF with the document's depth and resolution.
+    Layer { bit_depth: u8, dpi: f32 },
+}
+
+/// The settings part of a "Save and edit later" file.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct EditFile {
+    format: String,
+    version: u32,
+    /// `scene` (merge, RAW, float file) or `photo`.
+    source: String,
+    name: String,
+    settings: Develop,
+}
+
+const EDIT_FORMAT: &str = "dynamazo-edit";
 
 /// Packed 8-bit sRGB.
 #[derive(Clone)]
@@ -122,6 +150,7 @@ pub enum Job {
     Export {
         set: Develop,
         path: PathBuf,
+        kind: ExportKind,
     },
     /// Small pictures of the open picture with other settings (presets, Last Edits); keys come back.
     Thumbs {
@@ -405,7 +434,7 @@ fn run(st: &mut State, jobs: Vec<Job>) -> Vec<Done> {
                 tile = None;
                 loupe = None;
             }
-            Job::Export { set, path } => exports.push((set, path)),
+            Job::Export { set, path, kind } => exports.push((set, path, kind)),
             Job::Thumbs { pic, list } => thumbs.extend(list.into_iter().map(|(k, s)| (pic, k, s))),
             Job::Gather { paths, step } => {
                 merge_preview = None;
@@ -477,19 +506,12 @@ fn run(st: &mut State, jobs: Vec<Job>) -> Vec<Done> {
     let Some(doc) = st.doc.clone() else {
         return out;
     };
-    for (set, path) in exports {
-        let mut refs = st.refs(&doc, &set);
-        let l = st.full_layers(&doc, &set);
-        let f = local::active(&set)
-            .then(|| local::fields_for(&doc.scene, l, &set, None, &mut refs))
-            .flatten();
-        let img = render_with(&doc.scene, l, &set, f.as_ref());
-        out.push(
-            match azo_io::save(&path, &img, azo_io::SaveOptions::default()) {
-                Ok(()) => Done::Exported(path),
-                Err(e) => Done::ExportFailed(format!("{e:#}")),
-            },
-        );
+    for (set, path, kind) in exports {
+        let r = export(st, &doc, &set, &path, kind);
+        out.push(match r {
+            Ok(()) => Done::Exported(path),
+            Err(e) => Done::ExportFailed(format!("{e:#}")),
+        });
     }
     if let Some((gen, set)) = preview {
         let t = Instant::now();
@@ -726,6 +748,90 @@ fn create(
     }
 }
 
+/// The finished picture at full size.
+fn finished(st: &mut State, doc: &Doc, set: &Develop) -> ImageF32 {
+    let mut refs = st.refs(doc, set);
+    let l = st.full_layers(doc, set);
+    let f = local::active(set)
+        .then(|| local::fields_for(&doc.scene, l, set, None, &mut refs))
+        .flatten();
+    render_with(&doc.scene, l, set, f.as_ref())
+}
+
+fn export(st: &mut State, doc: &Doc, set: &Develop, path: &Path, kind: ExportKind) -> Result<()> {
+    match kind {
+        ExportKind::Picture => {
+            let img = finished(st, doc, set);
+            azo_io::save(path, &img, azo_io::SaveOptions::default())
+        }
+        ExportKind::Scene => azo_io::save_float(path, &doc.scene),
+        ExportKind::Layer { bit_depth, dpi } => {
+            let img = finished(st, doc, set);
+            let opt = azo_io::SaveOptions {
+                bit_depth,
+                dpi: Some(dpi),
+                ..Default::default()
+            };
+            azo_io::save(path, &img, opt)
+        }
+        ExportKind::EditLater => {
+            let img = finished(st, doc, set);
+            let file = EditFile {
+                format: EDIT_FORMAT.into(),
+                version: 1,
+                source: match doc.source {
+                    Source::Scene => "scene",
+                    Source::Photo => "photo",
+                }
+                .into(),
+                name: doc.name.clone(),
+                settings: set.clone(),
+            };
+            azo_io::save_edit_later_scene(
+                path,
+                &img,
+                azo_io::SaveOptions::default(),
+                &azo_io::Metadata::default(),
+                &doc.scene,
+                azo_io::DYNAMAZO_TAG,
+                &serde_json::to_string(&file)?,
+            )
+        }
+    }
+}
+
+/// A "Save and edit later" file written by Dynamazo, opened with its scene and settings.
+fn open_edit_later(path: &Path) -> Result<Option<Arc<Doc>>> {
+    let Some(e) = azo_io::read_edit_later(path)? else {
+        return Ok(None);
+    };
+    if e.tag != azo_io::DYNAMAZO_TAG {
+        // Another app's file: its first picture opens like any photo.
+        return Ok(None);
+    }
+    let file: EditFile = serde_json::from_str(&e.settings_json)
+        .map_err(|err| anyhow::anyhow!("the settings in this file cannot be read: {err}"))?;
+    if file.format != EDIT_FORMAT || file.version > 1 {
+        anyhow::bail!("this file was saved by a newer Dynamazo");
+    }
+    let source = if file.source == "photo" {
+        Source::Photo
+    } else {
+        Source::Scene
+    };
+    let scene = e.original.image;
+    let mut doc = new_doc(
+        name(path),
+        vec![path.to_path_buf()],
+        scene.clone(),
+        scene,
+        source,
+        Vec::new(),
+    );
+    Arc::get_mut(&mut doc).expect("new").settings = Some(file.settings.clamped());
+    Ok(Some(doc))
+}
+
 fn crop(img: &ImageF32, r: Region) -> ImageF32 {
     let mut out = ImageF32::new(r.w, r.h);
     for y in 0..r.h as usize {
@@ -739,6 +845,11 @@ fn crop(img: &ImageF32, r: Region) -> ImageF32 {
 /// One photo opens as it is; several are merged with the standard options (the merge window follows in
 /// phase 5).
 fn open_doc(paths: Vec<PathBuf>) -> Result<Arc<Doc>> {
+    if paths.len() == 1 {
+        if let Some(doc) = open_edit_later(&paths[0])? {
+            return Ok(doc);
+        }
+    }
     let (scene, original, source, warnings, title) = if paths.len() == 1 {
         let (img, raw) = open_single(&paths[0])?;
         let source = if raw { Source::Scene } else { Source::Photo };
@@ -773,6 +884,7 @@ fn new_doc(
         preview,
         preview_original,
         warnings,
+        settings: None,
     })
 }
 
@@ -795,6 +907,7 @@ mod tests {
             preview_original: scene.downscale_to(150),
             scene,
             warnings: Vec::new(),
+            settings: None,
         })
     }
 
@@ -962,5 +1075,38 @@ mod tests {
             })
             .collect();
         assert_eq!(keys, ["b:01", "b:02"]);
+    }
+
+    #[test]
+    fn edit_later_brings_back_scene_and_settings() {
+        let dir = std::env::temp_dir().join("dynamazo-worker-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = doc();
+        let mut st = State {
+            doc: Some(d.clone()),
+            ..Default::default()
+        };
+        let set = Develop {
+            exposure: 25.0,
+            saturation: -40.0,
+            ..Develop::default()
+        };
+        let path = dir.join("edit.tif");
+        export(&mut st, &d, &set, &path, ExportKind::EditLater).unwrap();
+        let back = open_doc(vec![path.clone()]).unwrap();
+        assert_eq!(back.settings.as_ref(), Some(&set.clone().clamped()));
+        assert_eq!(back.source, Source::Scene);
+        assert_eq!((back.scene.w, back.scene.h), (d.scene.w, d.scene.h));
+        for (a, b) in back.scene.data.iter().zip(&d.scene.data) {
+            for k in 0..3 {
+                assert!((a[k] - b[k]).abs() <= b[k] * 1e-3 + 1e-6);
+            }
+        }
+        // The merged scene alone, as EXR.
+        let exr = dir.join("scene.exr");
+        export(&mut st, &d, &set, &exr, ExportKind::Scene).unwrap();
+        let back = open_doc(vec![exr]).unwrap();
+        assert!(back.settings.is_none());
+        assert_eq!(back.scene.data, d.scene.data);
     }
 }

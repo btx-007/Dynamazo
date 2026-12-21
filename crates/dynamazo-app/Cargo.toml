@@ -14,6 +14,7 @@ azo-core = { workspace = true, features = ["std"] }
 azo-io = { workspace = true }
 azo-ui = { workspace = true }
 azo-ai = { workspace = true }
+azo-link = { workspace = true }
 dynamazo-core = { workspace = true }
 dynamazo-merge = { workspace = true }
 anyhow = { workspace = true }
@@ -24,8 +25,14 @@ eframe = { version = "0.38", default-features = false, features = ["default_font
 egui = "0.38"
 rfd = "0.18"
 crossbeam-channel = "0.5"
+global-hotkey = "0.11"
+raw-window-handle = "0.6"
 # Keeps freed memory mapped: a render makes many full-size images.
 mimalloc = { version = "0.1", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.21"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.38", default-features = false, features = ["x11", "wayland"] }

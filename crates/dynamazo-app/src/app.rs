@@ -3,11 +3,12 @@
 use crate::i18n::{tr, trf};
 use crate::left::{self, LeftAsk, LeftOut, LeftState};
 use crate::library::Library;
+use crate::link::{self, Msg};
 use crate::local::{self, ImageGeo, LocalUi};
 use crate::merge::{find_window, Ask, FindUi, MergeUi};
 use crate::panel;
 use crate::prefs::Prefs;
-use crate::worker::{self, Doc, Done, Job, Purpose, Rgb};
+use crate::worker::{self, Doc, Done, ExportKind, Job, Purpose, Rgb};
 use azo_core::image::{ImageF32, Region};
 use azo_ui::history::{History, Snapshots};
 use azo_ui::view::{self, CompareMode, View, ZoomPref};
@@ -30,7 +31,7 @@ const MAX_TILE: u64 = 64_000_000;
 /// File types the open dialog offers.
 const OPEN_TYPES: &[&str] = &[
     "rw2", "dng", "cr2", "cr3", "nef", "arw", "orf", "raf", "pef", "srw", "jpg", "jpeg", "tif",
-    "tiff", "png",
+    "tiff", "png", "exr",
 ];
 
 /// A sharp render of part of the picture.
@@ -84,6 +85,8 @@ struct Demo {
     local: Option<String>,
     /// Select this adjustment and show its mask (`DYNAMAZO_LOCAL_SHOW=1` or `1:bw`).
     local_show: Option<(usize, bool)>,
+    /// Show the picture as if it came from PhotoCraft (`DYNAMAZO_PC=1`: Apply and Cancel).
+    pc: bool,
     stage: u8,
     frames: u32,
 }
@@ -115,14 +118,40 @@ impl Demo {
                 let (i, mode) = s.split_once(':').unwrap_or((&s, ""));
                 Some((i.trim().parse().ok()?, mode == "bw"))
             }),
+            pc: var("DYNAMAZO_PC").is_some(),
             stage: 0,
             frames: 0,
         })
     }
 }
 
+/// How the program was started.
+pub struct Start {
+    /// By `dynamazo-launch`: PhotoCraft is linked.
+    pub linked: bool,
+    /// Go to the background after the first frame (`--tray`).
+    pub background: bool,
+}
+
 pub struct DynamazoApp {
     ctx: egui::Context,
+    /// Messages of the PhotoCraft link, hotkey, tray and second launches.
+    link_tx: Sender<Msg>,
+    link_rx: Receiver<Msg>,
+    linked: bool,
+    tray: Option<crate::tray::Tray>,
+    /// Quit was chosen: let the window close for real.
+    quitting: bool,
+    start_in_background: bool,
+    _hotkey: Option<global_hotkey::GlobalHotKeyManager>,
+    /// The picture in the editor came from PhotoCraft (Apply places it there as a layer).
+    pc: Option<azo_link::FetchedImage>,
+    /// A PhotoCraft picture is being opened.
+    fetching: Option<azo_link::FetchedImage>,
+    /// The layer file is being written for this PhotoCraft picture.
+    applying: Option<azo_link::FetchedImage>,
+    /// The export being written opens in PhotoCraft as a new document.
+    open_in_pc: bool,
     prefs: Prefs,
     jobs: Sender<Job>,
     done: Receiver<Done>,
@@ -170,16 +199,42 @@ pub struct DynamazoApp {
 }
 
 impl DynamazoApp {
-    pub fn new(cc: &eframe::CreationContext, prefs: Prefs, files: Vec<PathBuf>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext,
+        prefs: Prefs,
+        files: Vec<PathBuf>,
+        start: Start,
+        (link_tx, link_rx): (Sender<Msg>, Receiver<Msg>),
+    ) -> Self {
         let ctx = cc.egui_ctx.clone();
         let wake = {
             let c = ctx.clone();
             move || c.request_repaint()
         };
-        let (jobs, done) = worker::spawn(wake);
+        let (jobs, done) = worker::spawn(wake.clone());
         let view = View::new(prefs.compare, ZoomPref::Fit);
+        let demo = Demo::from_env();
+        let mut hotkey_error = None;
+        let hotkey = if demo.is_none() {
+            link::register_hotkey(link_tx.clone(), wake)
+                .map_err(|e| hotkey_error = Some(format!("{e:#}")))
+                .ok()
+        } else {
+            None
+        };
         let mut app = Self {
             ctx,
+            link_tx,
+            link_rx,
+            linked: start.linked,
+            tray: None,
+            quitting: false,
+            start_in_background: start.background,
+            _hotkey: hotkey,
+            pc: None,
+            fetching: None,
+            applying: None,
+            open_in_pc: false,
             prefs,
             jobs,
             done,
@@ -197,7 +252,7 @@ impl DynamazoApp {
             loupe_spot: None,
             hold_before: false,
             toasts: Vec::new(),
-            demo: Demo::from_env(),
+            demo,
             show_about: false,
             merge: None,
             in_merge: false,
@@ -218,6 +273,20 @@ impl DynamazoApp {
         };
         if let Some(d) = &app.demo {
             app.loupe_spot = d.loupe;
+        }
+        if let Some(e) = hotkey_error {
+            app.toast(trf("toast.hotkey_unavailable", &[&e]), true);
+        }
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(h) = cc.window_handle() {
+                if let RawWindowHandle::Win32(w) = h.as_raw() {
+                    crate::tray::set_window(w.hwnd.get());
+                }
+            }
+        }
+        if app.demo.is_none() {
+            app.sync_tray();
         }
         if let Some(dir) = app.demo.as_ref().and_then(|d| d.find.clone()) {
             app.find_in(dir);
@@ -242,10 +311,153 @@ impl DynamazoApp {
         }
     }
 
+    fn waker(&self) -> impl Fn() + Send + Clone + 'static {
+        let c = self.ctx.clone();
+        move || c.request_repaint()
+    }
+
+    /// Ctrl+Alt+D: PhotoCraft's current picture opens here as a single photo.
+    fn fetch(&mut self) {
+        if self.busy.is_some() {
+            return;
+        }
+        self.busy = Some(tr("busy.fetching").to_string());
+        let wake = self.waker();
+        link::spawn(&self.link_tx, wake, link::fetch);
+    }
+
+    /// Apply: the finished picture becomes the layer "Dynamazo" in the PhotoCraft document.
+    fn apply(&mut self) {
+        let Some(from) = self.pc.clone() else {
+            return;
+        };
+        self.busy = Some(tr("busy.sending").to_string());
+        self.exporting = Some(self.set.clone());
+        self.applying = Some(from.clone());
+        let _ = self.jobs.send(Job::Export {
+            set: self.set.clone(),
+            path: link::result_path(),
+            kind: ExportKind::Layer {
+                bit_depth: if from.depth >= 16 { 16 } else { 8 },
+                dpi: from.dpi,
+            },
+        });
+    }
+
+    /// Cancel: PhotoCraft keeps its picture unchanged.
+    fn cancel_pc(&mut self) {
+        self.pc = None;
+        self.toast(tr("toast.pc_cancelled"), false);
+        self.send_to_background();
+    }
+
+    /// "Open in PhotoCraft": writes the finished picture as a 16-bit TIFF, then opens it there as a new
+    /// document.
+    fn open_in_pc_dialog(&mut self) {
+        let Some(o) = &self.doc else {
+            return;
+        };
+        let stem = o.doc.paths[0]
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "picture".into());
+        let mut d = rfd::FileDialog::new()
+            .set_title(tr("dialog.open_in_pc_title"))
+            .set_file_name(format!("{stem}-dynamazo.tif"))
+            .add_filter("TIFF 16 bit", &["tif", "tiff"]);
+        if let Some(f) = o.doc.paths[0].parent() {
+            d = d.set_directory(f);
+        }
+        if let Some(path) = d.save_file() {
+            self.busy = Some(tr("busy.exporting").to_string());
+            self.exporting = Some(self.set.clone());
+            self.open_in_pc = true;
+            let _ = self.jobs.send(Job::Export {
+                set: self.set.clone(),
+                path,
+                kind: ExportKind::Picture,
+            });
+        }
+    }
+
+    fn start_linked(&mut self) {
+        self.linked = true;
+        self.busy = Some(tr("busy.starting_pc").to_string());
+        let wake = self.waker();
+        link::spawn(&self.link_tx, wake, link::start_linked_photocraft);
+    }
+
+    /// Adds or removes the tray icon to match the preference.
+    fn sync_tray(&mut self) {
+        match (self.prefs.keep_in_tray, self.tray.is_some()) {
+            (true, false) => match crate::tray::create(self.link_tx.clone(), self.waker()) {
+                Ok(t) => self.tray = Some(t),
+                Err(e) => self.toast(trf("toast.tray_failed", &[&format!("{e:#}")]), true),
+            },
+            (false, true) => self.tray = None,
+            _ => {}
+        }
+    }
+
+    /// After Apply/Cancel: back to the tray if it is on, else minimise.
+    fn send_to_background(&mut self) {
+        self.set_fullscreen(false);
+        if self.tray.is_some() {
+            crate::tray::hide();
+        } else {
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+    }
+
+    fn bring_to_front(&self) {
+        self.ctx
+            .send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// Messages of the link, hotkey, tray and second launches.
+    fn handle_link(&mut self) {
+        while let Ok(m) = self.link_rx.try_recv() {
+            match m {
+                Msg::Fetched(f) => {
+                    self.set_fullscreen(false);
+                    self.in_merge = false;
+                    self.busy = Some(tr("busy.opening").to_string());
+                    let _ = self.jobs.send(Job::Open(vec![f.path.clone()]));
+                    self.fetching = Some(f);
+                    self.bring_to_front();
+                }
+                Msg::Info(t) => {
+                    self.busy = None;
+                    self.toast(t, false);
+                }
+                Msg::Error(t) => {
+                    self.busy = None;
+                    self.toast(t, true);
+                }
+                Msg::FetchRequested => self.fetch(),
+                Msg::Show => self.bring_to_front(),
+                Msg::Applied(t) => {
+                    self.busy = None;
+                    self.pc = None;
+                    self.toast(t, false);
+                    self.send_to_background();
+                }
+                Msg::OpenFiles(files) => self.open(files),
+                Msg::Quit => {
+                    self.quitting = true;
+                    self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
     fn open(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
         }
+        self.fetching = None;
         if let Some(dir) = paths[0].parent() {
             self.prefs.last_folder = Some(dir.to_path_buf());
         }
@@ -334,7 +546,7 @@ impl DynamazoApp {
         }
     }
 
-    fn export_dialog(&mut self) {
+    fn export_dialog(&mut self, kind: ExportKind) {
         let Some(o) = &self.doc else {
             return;
         };
@@ -342,21 +554,36 @@ impl DynamazoApp {
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "picture".into());
-        let mut d = rfd::FileDialog::new()
-            .set_title(tr("dialog.export_title"))
-            .set_file_name(format!("{stem}-dynamazo.tif"))
-            .add_filter("TIFF 16 bit", &["tif", "tiff"])
-            .add_filter("JPEG", &["jpg", "jpeg"])
-            .add_filter("PNG", &["png"]);
+        let mut d = rfd::FileDialog::new();
+        d = match kind {
+            ExportKind::Picture | ExportKind::Layer { .. } => d
+                .set_title(tr("dialog.export_title"))
+                .set_file_name(format!("{stem}-dynamazo.tif"))
+                .add_filter("TIFF 16 bit", &["tif", "tiff"])
+                .add_filter("JPEG", &["jpg", "jpeg"])
+                .add_filter("PNG", &["png"]),
+            ExportKind::Scene => d
+                .set_title(tr("dialog.export_scene_title"))
+                .set_file_name(format!("{stem}-scene.tif"))
+                .add_filter("TIFF 32 bit", &["tif", "tiff"])
+                .add_filter("OpenEXR", &["exr"]),
+            ExportKind::EditLater => d
+                .set_title(tr("dialog.edit_later_title"))
+                .set_file_name(format!("{stem}-dynamazo-edit.tif"))
+                .add_filter("TIFF", &["tif", "tiff"]),
+        };
         if let Some(f) = o.doc.paths[0].parent() {
             d = d.set_directory(f);
         }
         if let Some(path) = d.save_file() {
             self.busy = Some(tr("busy.exporting").to_string());
-            self.exporting = Some(self.set.clone());
+            if kind != ExportKind::Scene {
+                self.exporting = Some(self.set.clone());
+            }
             let _ = self.jobs.send(Job::Export {
                 set: self.set.clone(),
                 path,
+                kind,
             });
         }
     }
@@ -488,6 +715,19 @@ impl DynamazoApp {
             match d {
                 Done::Opened { doc, original } => {
                     self.busy = None;
+                    let doc_settings = doc.settings.clone();
+                    self.pc = self.fetching.take();
+                    if self.demo.as_ref().is_some_and(|d| d.pc) {
+                        self.pc = Some(azo_link::FetchedImage {
+                            path: doc.paths[0].clone(),
+                            doc_name: doc.name.clone(),
+                            doc_path: None,
+                            width: doc.scene.w,
+                            height: doc.scene.h,
+                            depth: 16,
+                            dpi: 300.0,
+                        });
+                    }
                     self.from_merge = self.merge.as_ref().is_some_and(|m| m.creating);
                     if let Some(m) = &mut self.merge {
                         m.creating = false;
@@ -505,7 +745,11 @@ impl DynamazoApp {
                             until: Instant::now() + Duration::from_secs(8),
                         });
                     }
-                    self.toast(trf("toast.opened", &[&doc.name]), false);
+                    let name = match &self.pc {
+                        Some(f) => format!("{} (PhotoCraft)", f.doc_name),
+                        None => doc.name.clone(),
+                    };
+                    self.toast(trf("toast.opened", &[&name]), false);
                     self.doc = Some(Opened {
                         doc,
                         before,
@@ -519,7 +763,9 @@ impl DynamazoApp {
                         loupe: None,
                         loupe_asked: None,
                     });
-                    self.set = if self.from_merge {
+                    self.set = if let Some(s) = &doc_settings {
+                        s.clone()
+                    } else if self.from_merge {
                         presets::first().settings()
                     } else {
                         Develop::default()
@@ -563,6 +809,7 @@ impl DynamazoApp {
                 }
                 Done::OpenFailed(e) => {
                     self.busy = None;
+                    self.fetching = None;
                     self.toast(trf("toast.open_failed", &[&e]), true);
                     if let Some(d) = &self.demo {
                         eprintln!("cannot open: {e}");
@@ -662,10 +909,22 @@ impl DynamazoApp {
                         self.lib.record_last_edit(&name, &s);
                         self.save_library();
                     }
-                    self.toast(trf("toast.exported", &[&p.display()]), false);
+                    if let Some(from) = self.applying.take() {
+                        self.busy = Some(tr("busy.sending").to_string());
+                        let wake = self.waker();
+                        link::spawn(&self.link_tx, wake, move || link::send_back(p, from));
+                    } else if std::mem::take(&mut self.open_in_pc) {
+                        self.busy = Some(tr("busy.opening_in_pc").to_string());
+                        let wake = self.waker();
+                        link::spawn(&self.link_tx, wake, move || link::open_in_photocraft(p));
+                    } else {
+                        self.toast(trf("toast.exported", &[&p.display()]), false);
+                    }
                 }
                 Done::ExportFailed(e) => {
                     self.busy = None;
+                    self.applying = None;
+                    self.open_in_pc = false;
                     self.exporting = None;
                     self.toast(trf("toast.export_failed", &[&e]), true);
                 }
@@ -770,7 +1029,7 @@ impl DynamazoApp {
             self.open_dialog();
         }
         if export && self.busy.is_none() && !self.in_merge {
-            self.export_dialog();
+            self.export_dialog(ExportKind::Picture);
         }
         if undo {
             self.undo();
@@ -835,11 +1094,29 @@ impl DynamazoApp {
                     .clicked()
                 {
                     ui.close();
-                    self.export_dialog();
+                    self.export_dialog(ExportKind::Picture);
+                }
+                let ok = has && self.busy.is_none() && !self.in_merge;
+                if ui
+                    .add_enabled(ok, egui::Button::new(tr("menu.save_edit_later")))
+                    .on_hover_text(tr("menu.save_edit_later_tip"))
+                    .clicked()
+                {
+                    ui.close();
+                    self.export_dialog(ExportKind::EditLater);
+                }
+                if ui
+                    .add_enabled(ok, egui::Button::new(tr("menu.export_scene")))
+                    .on_hover_text(tr("menu.export_scene_tip"))
+                    .clicked()
+                {
+                    ui.close();
+                    self.export_dialog(ExportKind::Scene);
                 }
                 ui.separator();
                 if ui.button(tr("menu.quit")).clicked() {
                     ui.close();
+                    self.quitting = true;
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
@@ -861,6 +1138,40 @@ impl DynamazoApp {
                 {
                     ui.close();
                     self.reset_all();
+                }
+            });
+            ui.menu_button("PhotoCraft", |ui| {
+                if ui.button(tr("menu.start_linked")).clicked() {
+                    ui.close();
+                    self.start_linked();
+                }
+                if ui
+                    .add_enabled(
+                        self.busy.is_none(),
+                        egui::Button::new(format!("{}  (Ctrl+Alt+D)", tr("menu.fetch"))),
+                    )
+                    .clicked()
+                {
+                    ui.close();
+                    self.fetch();
+                }
+                let ok = has && self.busy.is_none() && !self.in_merge;
+                if ui
+                    .add_enabled(ok, egui::Button::new(tr("menu.open_in_pc")))
+                    .on_hover_text(tr("menu.open_in_pc_tip"))
+                    .clicked()
+                {
+                    ui.close();
+                    self.open_in_pc_dialog();
+                }
+                ui.separator();
+                if ui
+                    .checkbox(&mut self.prefs.keep_in_tray, tr("prefs.keep_in_tray"))
+                    .on_hover_text(tr("prefs.keep_in_tray_hint"))
+                    .changed()
+                {
+                    self.save_prefs();
+                    self.sync_tray();
                 }
             });
             ui.menu_button(tr("menu.view"), |ui| {
@@ -1000,9 +1311,27 @@ impl DynamazoApp {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let busy = self.busy.is_some();
-                let b = egui::Button::new(tr("button.export")).selected(true);
-                if ui.add_enabled(self.doc.is_some() && !busy, b).clicked() {
-                    self.export_dialog();
+                if self.pc.is_some() && self.doc.is_some() {
+                    let b = egui::Button::new(tr("button.apply")).selected(true);
+                    if ui
+                        .add_enabled(!busy, b)
+                        .on_hover_text(tr("button.apply_tip"))
+                        .clicked()
+                    {
+                        self.apply();
+                    }
+                    if ui
+                        .add_enabled(!busy, egui::Button::new(tr("button.cancel")))
+                        .on_hover_text(tr("button.cancel_tip"))
+                        .clicked()
+                    {
+                        self.cancel_pc();
+                    }
+                } else {
+                    let b = egui::Button::new(tr("button.export")).selected(true);
+                    if ui.add_enabled(self.doc.is_some() && !busy, b).clicked() {
+                        self.export_dialog(ExportKind::Picture);
+                    }
                 }
             });
         });
@@ -1416,6 +1745,16 @@ fn compare_modes() -> [(CompareMode, &'static str); 3] {
 impl eframe::App for DynamazoApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_messages();
+        self.handle_link();
+        if std::mem::take(&mut self.start_in_background) {
+            self.send_to_background();
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && self.tray.is_some() && !self.quitting {
+            self.set_fullscreen(false);
+            // "Keep running in the notification area": closing only hides the window.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            crate::tray::hide();
+        }
         self.demo_tick(ctx);
         self.shortcuts(ctx);
         self.merge_tick();

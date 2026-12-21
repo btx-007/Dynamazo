@@ -1,0 +1,13 @@
+[package]
+name = "dynamazo-launch"
+description = "Starts PhotoCraft with the shared azo control link, then starts Dynamazo (and every other installed azo app) in the tray"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "dynamazo-launch"
+path = "src/main.rs"
+
+[dependencies]
+azo-link = { workspace = true }

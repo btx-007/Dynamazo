@@ -277,8 +277,12 @@ impl Series {
     }
 }
 
-/// Opens one photo. The second value is true for RAW, whose numbers are scene light.
+/// Opens one photo. The second value is true for RAW and float files (32-bit TIFF, EXR), whose numbers
+/// are scene light.
 pub fn open_single(path: &Path) -> Result<(ImageF32, bool)> {
+    if azo_io::is_float_file(path) {
+        return Ok((azo_io::load_float(path)?.0, true));
+    }
     if is_raw(path) {
         let r = RawShot::open(path)?;
         return Ok((r.develop(r.white_balance())?.image, true));

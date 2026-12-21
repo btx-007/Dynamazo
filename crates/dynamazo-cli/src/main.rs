@@ -40,6 +40,9 @@ enum Cmd {
         /// Also save the middle exposure on its own, for comparing
         #[arg(long)]
         reference_out: Option<PathBuf>,
+        /// Also save the merged scene before tone mapping (32-bit .tif or .exr)
+        #[arg(long)]
+        scene_out: Option<PathBuf>,
         /// Exposure of each photo in EV, in the order of the files (e.g. 0,-2,2)
         #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
         ev: Option<Vec<f64>>,
@@ -61,7 +64,7 @@ enum Cmd {
         #[command(flatten)]
         look: Look,
     },
-    /// Develop a single photo (RAW, JPEG, TIFF or PNG)
+    /// Develop a single photo (RAW, JPEG, TIFF, PNG, 32-bit TIFF or EXR)
     Apply {
         file: PathBuf,
         /// Result (.tif, .jpg or .png)
@@ -100,6 +103,7 @@ fn main() -> Result<()> {
             files,
             out,
             reference_out,
+            scene_out,
             ev,
             no_align,
             no_ghosts,
@@ -135,6 +139,10 @@ fn main() -> Result<()> {
             look.finish(&m.image, Source::Scene, &out)?;
             if let Some(p) = &reference_out {
                 look.save(p, &m.reference)?;
+            }
+            if let Some(p) = &scene_out {
+                azo_io::save_float(p, &m.image)?;
+                println!("scene saved to {}", p.display());
             }
             Ok(())
         }

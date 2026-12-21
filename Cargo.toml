@@ -6,6 +6,7 @@ members = [
     "crates/dynamazo-merge",
     "crates/dynamazo-cli",
     "crates/dynamazo-app",
+    "crates/dynamazo-launch",
 ]
 
 [workspace.package]
@@ -19,6 +20,7 @@ azo-core = { path = "../Silverazo/crates/azo-core", default-features = false }
 azo-io = { path = "../Silverazo/crates/azo-io" }
 azo-ui = { path = "../Silverazo/crates/azo-ui" }
 azo-ai = { path = "../Silverazo/crates/azo-ai" }
+azo-link = { path = "../Silverazo/crates/azo-link" }
 dynamazo-core = { path = "crates/dynamazo-core" }
 dynamazo-raw = { path = "crates/dynamazo-raw" }
 dynamazo-merge = { path = "crates/dynamazo-merge" }

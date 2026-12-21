@@ -14,6 +14,8 @@ pub struct Prefs {
     pub last_folder: Option<PathBuf>,
     /// Delete local adjustments without asking.
     pub skip_local_delete_confirm: bool,
+    /// Closing the window keeps Dynamazo in the notification area (Ctrl+Alt+D answers at once).
+    pub keep_in_tray: bool,
 }
 
 impl Default for Prefs {
@@ -24,6 +26,7 @@ impl Default for Prefs {
             show_loupe: true,
             last_folder: None,
             skip_local_delete_confirm: false,
+            keep_in_tray: false,
         }
     }
 }
@@ -73,6 +76,7 @@ mod tests {
             show_loupe: false,
             last_folder: Some("C:/photos".into()),
             skip_local_delete_confirm: true,
+            keep_in_tray: true,
         };
         mine.save_to(&p).unwrap();
         assert_eq!(Prefs::load_from(&p), mine);
