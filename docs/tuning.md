@@ -124,3 +124,13 @@ Where the code differs from the first design, or a constant was chosen by lookin
 - **Quick log2 and power:** `tone.rs` has its own versions, for the app as well (errors below 3e-6 EV and 1e-6).
 - **Occasional failure in PhotoCraft** ("exceeded its instruction budget"): seen once with this plug-in. It comes from
   PhotoCraft, see `photocraft-api-findings.md` in Silverazo.
+
+## Installers and release (phase 10)
+- **Fine alignment fixed:** photos that already lined up exactly (tripod) were marked "Only roughly aligned", because the
+  fine step counts as successful only when it improves the rough one. A fine result within 0.5 px of the rough one now
+  confirms it.
+- **RAW library licence:** rawler is LGPL-2.1 and is linked into the programs. Dynamazo's full source and build steps are
+  public, the licence texts are in `packaging/THIRD-PARTY-NOTICES.txt` (made by `scripts/make-notices.py`), and the
+  installer, the About window, the README and the guide name it.
+- **Not signed yet:** `package.yml` has no signing step; the sister apps' step can be copied once a certificate exists.
+- **Guide pictures:** screenshot mode ignores the mouse and the remembered window layout.

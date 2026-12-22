@@ -1,0 +1,165 @@
+# Installers and packages (phase 10): Windows MSI, macOS .app (zip), Linux tar.gz.
+# Runs on pushes to main and by hand; the packages are uploaded as workflow artifacts.
+# A pushed version tag (v0.1.0, ...) also publishes them as a GitHub Release, a plain download page:
+# https://github.com/btx-007/Dynamazo/releases/latest
+name: Package
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+env:
+  # Until Silverazo tags the first shared release, see ci.yml.
+  SILVERAZO_REF: main
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: Dynamazo
+      # The shared azo crates come from a Silverazo checkout next to this repository (as in ci.yml). Silverazo
+      # uses SHA-256 object ids, which actions/checkout cannot fetch.
+      - name: Checkout the shared crates (Silverazo)
+        shell: bash
+        run: |
+          git init -q --object-format=sha256 Silverazo
+          cd Silverazo
+          git remote add origin "https://github.com/btx-007/Silverazo.git"
+          git fetch -q --depth=1 origin "$SILVERAZO_REF"
+          git checkout -q FETCH_HEAD
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Dynamazo
+      - name: WiX Toolset 3
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ($env:WIX -and (Test-Path (Join-Path $env:WIX "bin\candle.exe"))) {
+            "WIXBIN=$(Join-Path $env:WIX 'bin')" >> $env:GITHUB_ENV
+          } else {
+            gh release download wix3141rtm --repo wixtoolset/wix3 --pattern wix314-binaries.zip --dir $env:RUNNER_TEMP
+            Expand-Archive (Join-Path $env:RUNNER_TEMP "wix314-binaries.zip") (Join-Path $env:RUNNER_TEMP "wix")
+            "WIXBIN=$(Join-Path $env:RUNNER_TEMP 'wix')" >> $env:GITHUB_ENV
+          }
+      - name: Build the MSI
+        shell: pwsh
+        working-directory: Dynamazo
+        run: ./scripts/package-windows.ps1 -WixBin $env:WIXBIN
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-windows-msi
+          path: Dynamazo/dist/*.msi
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: Dynamazo
+      # The shared azo crates come from a Silverazo checkout next to this repository (as in ci.yml). Silverazo
+      # uses SHA-256 object ids, which actions/checkout cannot fetch.
+      - name: Checkout the shared crates (Silverazo)
+        run: |
+          git init -q --object-format=sha256 Silverazo
+          cd Silverazo
+          git remote add origin "https://github.com/btx-007/Silverazo.git"
+          git fetch -q --depth=1 origin "$SILVERAZO_REF"
+          git checkout -q FETCH_HEAD
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Dynamazo
+      - name: cargo-bundle
+        run: cargo install cargo-bundle --locked
+      - name: Build the app bundle
+        working-directory: Dynamazo
+        run: bash scripts/package-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-macos-app
+          path: Dynamazo/dist/*.zip
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: Dynamazo
+      # The shared azo crates come from a Silverazo checkout next to this repository (as in ci.yml). Silverazo
+      # uses SHA-256 object ids, which actions/checkout cannot fetch.
+      - name: Checkout the shared crates (Silverazo)
+        run: |
+          git init -q --object-format=sha256 Silverazo
+          cd Silverazo
+          git remote add origin "https://github.com/btx-007/Silverazo.git"
+          git fetch -q --depth=1 origin "$SILVERAZO_REF"
+          git checkout -q FETCH_HEAD
+      - name: System libraries (GTK file dialogs, X11/Wayland, OpenGL)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libgtk-3-dev libxkbcommon-dev \
+            libgl1-mesa-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libwayland-dev libxdo-dev
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Dynamazo
+      - name: Build the package
+        working-directory: Dynamazo
+        run: bash scripts/package-linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-linux-tar
+          path: Dynamazo/dist/*.tar.gz
+
+  release:
+    # Only for version tags: attach the packages to a GitHub Release named after the tag.
+    # Windows and Linux must succeed. The macOS package is added when its build worked; GitHub sometimes has no
+    # macOS machine free (Silverazo, 2026-12-14: "job was not acquired by Runner"), and that must not block a release.
+    if: >-
+      always() && startsWith(github.ref, 'refs/tags/v') &&
+      needs.windows.result == 'success' && needs.linux.result == 'success'
+    needs: [windows, macos, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          pattern: pkg-*
+          merge-multiple: true
+      - name: Check that the tag matches the version in the file names
+        run: |
+          ls -l packages
+          v="${GITHUB_REF_NAME#v}"
+          ls packages | grep -q -- "$v" || { echo "tag $GITHUB_REF_NAME does not match the package version"; exit 1; }
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MACOS_RESULT: ${{ needs.macos.result }}
+        run: |
+          notes="Windows: download the .msi and double-click it (installs for your user, no admin rights). If Windows warns about the publisher or says it protected your PC, choose More info, then Run anyway."
+          if [ "$MACOS_RESULT" = "success" ]; then
+            notes="$notes macOS and Linux packages are built automatically but untested."
+          else
+            notes="$notes The Linux package is built automatically but untested. No macOS package for this version: its build did not run on GitHub."
+          fi
+          gh release create "$GITHUB_REF_NAME" packages/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Dynamazo ${GITHUB_REF_NAME#v}" \
+            --notes "$notes"

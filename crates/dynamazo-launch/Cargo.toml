@@ -11,3 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 azo-link = { workspace = true }
+
+# Windows: name, version and icon inside the .exe (build.rs).
+[build-dependencies]
+winresource = "0.1"

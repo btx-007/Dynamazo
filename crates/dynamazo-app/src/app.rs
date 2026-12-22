@@ -1221,6 +1221,10 @@ impl DynamazoApp {
                 }
             });
             ui.menu_button(tr("menu.help"), |ui| {
+                if ui.button(tr("menu.user_guide")).clicked() {
+                    ui.close();
+                    self.open_user_guide();
+                }
                 if ui.button(tr("menu.about")).clicked() {
                     ui.close();
                     self.show_about = true;
@@ -1606,6 +1610,29 @@ impl DynamazoApp {
         ctx.request_repaint_after(Duration::from_millis(250));
     }
 
+    /// Help › User guide: `docs/user-guide.html` next to the program (installed), else in the working
+    /// folder (development). Opened in the system's browser.
+    fn open_user_guide(&mut self) {
+        let guide = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|d| d.join("docs").join("user-guide.html")))
+            .filter(|p| p.is_file())
+            .or_else(|| Some(PathBuf::from("docs/user-guide.html")).filter(|p| p.is_file()));
+        let Some(p) = guide else {
+            self.toast(tr("toast.guide_missing"), false);
+            return;
+        };
+        #[cfg(windows)]
+        let r = std::process::Command::new("explorer").arg(&p).spawn();
+        #[cfg(target_os = "macos")]
+        let r = std::process::Command::new("open").arg(&p).spawn();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let r = std::process::Command::new("xdg-open").arg(&p).spawn();
+        if let Err(e) = r {
+            self.toast(format!("{e}"), true);
+        }
+    }
+
     fn about(&mut self, ctx: &egui::Context) {
         let mut open = self.show_about;
         egui::Window::new("Dynamazo")
@@ -1620,6 +1647,9 @@ impl DynamazoApp {
                     tr("about.version"),
                     env!("CARGO_PKG_VERSION")
                 ));
+                ui.add_space(6.0);
+                ui.weak(tr("about.licence"));
+                ui.hyperlink("https://github.com/btx-007/Dynamazo");
             });
         self.show_about = open;
     }
@@ -1743,6 +1773,21 @@ fn compare_modes() -> [(CompareMode, &'static str); 3] {
 }
 
 impl eframe::App for DynamazoApp {
+    /// The real mouse must not disturb the pictures of the screenshot mode.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if self.demo.is_some() {
+            raw.events.retain(|e| {
+                !matches!(
+                    e,
+                    egui::Event::PointerMoved(_)
+                        | egui::Event::MouseMoved(_)
+                        | egui::Event::MouseWheel { .. }
+                        | egui::Event::PointerButton { .. }
+                )
+            });
+        }
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_messages();
         self.handle_link();

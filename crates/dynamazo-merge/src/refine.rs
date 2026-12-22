@@ -16,6 +16,8 @@ const FINEST: u32 = 2600;
 const FLOOR: f32 = 0.004;
 /// The result may not move the corners further than this share of the picture width from the start.
 const MAX_CHANGE: f64 = 0.02;
+/// Rough and fine result this close together confirm each other, in full-size pixels.
+const AGREES: f64 = 0.5;
 const N: usize = 9;
 
 /// One size of a photo: log brightness and which pixels may be used.
@@ -238,7 +240,8 @@ fn invert(m: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
     Some(std::array::from_fn(|r| std::array::from_fn(|c| cols[c][r])))
 }
 
-/// Improves `start` (full-size pixels, picture `w` × `h`). Returns it unchanged, and `false`, when nothing better is found.
+/// Improves `start` (full-size pixels, picture `w` × `h`). Returns `false`, and `start` unchanged, when the fine step
+/// finds nothing usable. When it lands within [`AGREES`] of `start` without being better, `start` was right already.
 pub fn refine(a: &Layers, b: &Layers, start: Transform, w: usize, h: usize) -> (Transform, bool) {
     let at_size = |t: &Transform, halvings: u32| Transform {
         m: t.m,
@@ -266,11 +269,12 @@ pub fn refine(a: &Layers, b: &Layers, start: Transform, w: usize, h: usize) -> (
         return (start, false);
     };
     let quality = |t: &Transform| spread(la, lb, &at_size(t, a.skip)).map_or(f32::MAX, |s| s.1);
-    let fine = t.distance(&start, w, h) <= w as f64 * MAX_CHANGE;
-    if fine && quality(&t) <= quality(&start) {
+    let moved = t.distance(&start, w, h);
+    let (before, after) = (quality(&start), quality(&t));
+    if moved <= w as f64 * MAX_CHANGE && after <= before {
         (t, true)
     } else {
-        (start, false)
+        (start, moved <= AGREES && before < f32::MAX)
     }
 }
 
@@ -342,6 +346,28 @@ mod tests {
                 "gain {gain}: off by {err} px, start {}",
                 start.distance(&want, w, h)
             );
+        }
+    }
+
+    #[test]
+    fn photos_from_a_tripod_count_as_aligned() {
+        let (w, h) = (1000, 700);
+        let still = Transform::from_rigid(
+            &Rigid {
+                dx: 0.0,
+                dy: 0.0,
+                angle: 0.0,
+            },
+            500.0,
+        );
+        let a = shoot(w, h, &still, 1.0);
+        for gain in [0.25, 4.0] {
+            let b = shoot(w, h, &still, gain);
+            let la = Layers::new(&pyramid(gray(&a.image)), &a, 1.0);
+            let lb = Layers::new(&pyramid(gray(&b.image)), &b, gain as f64);
+            let (got, fine) = refine(&la, &lb, still, w, h);
+            assert!(fine, "gain {gain}");
+            assert!(got.distance(&still, w, h) < 0.3);
         }
     }
 

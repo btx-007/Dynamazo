@@ -9,6 +9,14 @@ license.workspace = true
 name = "dynamazo"
 path = "src/main.rs"
 
+[package.metadata.bundle]
+name = "Dynamazo"
+identifier = "org.dynamazo.app"
+icon = ["../../packaging/icons/dynamazo-128.png", "../../packaging/icons/dynamazo-256.png", "../../packaging/icons/dynamazo-512.png"]
+category = "public.app-category.photography"
+short_description = "HDR photo editor"
+copyright = "Apache-2.0"
+
 [dependencies]
 azo-core = { workspace = true, features = ["std"] }
 azo-io = { workspace = true }
@@ -36,3 +44,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Wind
 
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.38", default-features = false, features = ["x11", "wayland"] }
+
+# Windows: name, version and icon inside the .exe (build.rs).
+[build-dependencies]
+winresource = "0.1"

@@ -1,0 +1,50 @@
+# Same checks as scripts/check.ps1, on every push and pull request.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  # The shared azo crates come from a Silverazo checkout next to this repository (Cargo.toml path
+  # dependencies) until Silverazo tags the first shared release; then Cargo.toml switches to the git tag
+  # and this step goes away.
+  SILVERAZO_REF: main
+
+jobs:
+  check:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: Dynamazo
+      # The Silverazo repository uses SHA-256 object ids, which actions/checkout cannot fetch.
+      - name: Checkout the shared crates (Silverazo)
+        run: |
+          git init -q --object-format=sha256 Silverazo
+          cd Silverazo
+          git remote add origin "https://github.com/btx-007/Silverazo.git"
+          git fetch -q --depth=1 origin "$SILVERAZO_REF"
+          git checkout -q FETCH_HEAD
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Dynamazo
+      - name: Format
+        working-directory: Dynamazo
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        working-directory: Dynamazo
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tests
+        working-directory: Dynamazo
+        run: cargo test --workspace
+      - name: Engine builds for wasm (no_std + alloc)
+        working-directory: Dynamazo
+        run: cargo build -p dynamazo-core --no-default-features --target wasm32-unknown-unknown --release

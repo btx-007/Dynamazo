@@ -1,4 +1,5 @@
 {
+  "about.licence": "Freie Software unter der Apache-Lizenz 2.0. RAW-Dateien werden mit rawler (LGPL 2.1) gelesen. Alle Lizenzen stehen in THIRD-PARTY-NOTICES.txt im Programmordner.",
   "about.text": "Fügt unterschiedlich belichtete Fotos einer Szene zusammen und macht aus jedem Helligkeitsumfang ein natürliches oder dramatisches Bild.",
   "about.version": "Version",
   "ai.ask_no": "Jetzt nicht",
@@ -221,6 +222,7 @@
   "menu.save_edit_later_tip": "Speichert ein TIFF mit dem fertigen Bild, der zusammengeführten Szene und allen Einstellungen. In Dynamazo wieder öffnen, um weiterzuarbeiten.",
   "menu.start_linked": "PhotoCraft verbunden starten",
   "menu.undo": "Rückgängig",
+  "menu.user_guide": "Benutzerhandbuch",
   "menu.view": "Ansicht",
   "merge.align": "Fotos ausrichten",
   "merge.align_hint": "Gleicht Fotos aus der Hand an",
@@ -270,6 +272,7 @@
   "toast.export_failed": "Das Bild konnte nicht exportiert werden: {0}",
   "toast.exported": "Gespeichert: {0}",
   "toast.fullscreen": "Vollbild: F oder Esc zum Verlassen",
+  "toast.guide_missing": "Das Benutzerhandbuch ist nicht installiert.",
   "toast.hotkey_taken": "Strg+Alt+D wird von einem anderen Programm benutzt: {0}",
   "toast.hotkey_unavailable": "Das Tastenkürzel Strg+Alt+D ist nicht verfügbar: {0}",
   "toast.import_mask_failed": "Maske konnte nicht importiert werden: {0}",

@@ -1,4 +1,5 @@
 {
+  "about.licence": "Software libre con licencia Apache 2.0. Los archivos RAW se leen con rawler (LGPL 2.1). Todas las licencias están en THIRD-PARTY-NOTICES.txt, en la carpeta del programa.",
   "about.text": "Une fotos de una escena con distinta exposición y convierte cualquier rango de luz en una imagen natural o dramática.",
   "about.version": "Versión",
   "ai.ask_no": "Ahora no",
@@ -221,6 +222,7 @@
   "menu.save_edit_later_tip": "Guarda un TIFF con la imagen terminada, la escena fusionada y todos los ajustes. Ábrelo de nuevo en Dynamazo para seguir editando.",
   "menu.start_linked": "Iniciar PhotoCraft vinculado",
   "menu.undo": "Deshacer",
+  "menu.user_guide": "Guía del usuario",
   "menu.view": "Ver",
   "merge.align": "Alinear fotos",
   "merge.align_hint": "Alinea fotos tomadas sin trípode",
@@ -270,6 +272,7 @@
   "toast.export_failed": "No se pudo exportar la imagen: {0}",
   "toast.exported": "Guardado: {0}",
   "toast.fullscreen": "Pantalla completa: F o Esc para salir",
+  "toast.guide_missing": "La guía del usuario no está instalada.",
   "toast.hotkey_taken": "Otro programa usa Ctrl+Alt+D: {0}",
   "toast.hotkey_unavailable": "El atajo Ctrl+Alt+D no está disponible: {0}",
   "toast.import_mask_failed": "No se pudo importar la máscara: {0}",

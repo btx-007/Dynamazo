@@ -1,0 +1,139 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Dynamazo per-user installer (WiX Toolset 3). Built by scripts/package-windows.ps1 (phase 10).
+
+  * Installs for the current user only into %LOCALAPPDATA%\Programs\Dynamazo: no administrator prompt.
+  * Start menu: "Dynamazo" and "PhotoCraft (Dynamazo linked)" (runs dynamazo-launch.exe).
+  * "Open with" entry for JPEG, PNG, TIFF, OpenEXR and camera RAW files. Dynamazo never becomes the default program for these types.
+  * The PhotoCraft filter plug-in goes to <install dir>\plugins. PhotoCraft's settings are not touched:
+    the user guide explains how to point Preferences > Plug-ins > Additional Plug-ins Folder there.
+  * Silverazo, Colorazo and Dynamazo install side by side (own UpgradeCode, folder and registry keys). Neither installer
+    touches the shared PhotoCraft link folder (%APPDATA%\azo-link), so uninstalling one app leaves the others
+    working.
+  * Per-user components need an HKCU registry value as key path and RemoveFolder entries (ICE38/ICE64).
+
+  Variables (candle -d): Version, RepoDir (repository root), BinDir (target\release), Wasm (plug-in file).
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Dynamazo" Language="1033" Version="$(var.Version)" Manufacturer="Dynamazo"
+           UpgradeCode="a9c8fc77-2df9-4a35-9d00-2b47445658c3">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" InstallPrivileges="limited"
+             Platform="x64" Description="Dynamazo HDR photo editor" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Dynamazo is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="DynamazoIcon" SourceFile="$(var.RepoDir)\packaging\icons\dynamazo.ico" />
+    <Property Id="ARPPRODUCTICON" Value="DynamazoIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/btx-007/Dynamazo" />
+
+    <UIRef Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.RepoDir)\packaging\windows\License.rtf" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT" Value="Start Dynamazo from the Start menu. To edit PhotoCraft images, use &quot;PhotoCraft (Dynamazo linked)&quot; and press Ctrl+Alt+D." />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="ProgramsDir" Name="Programs">
+          <Directory Id="INSTALLDIR" Name="Dynamazo">
+            <Directory Id="DocsDir" Name="docs" />
+            <Directory Id="PluginsDir" Name="plugins" />
+          </Directory>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder" />
+    </Directory>
+
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="AppFiles" Guid="01a4be96-5823-4155-93a3-85f517dd6034" Win64="yes">
+        <RegistryValue Root="HKCU" Key="Software\Dynamazo\Install" Name="Dir" Type="string" Value="[INSTALLDIR]" KeyPath="yes" />
+        <File Id="DynamazoExe" Name="dynamazo.exe" Source="$(var.BinDir)\dynamazo.exe" />
+        <File Id="LaunchExe" Name="dynamazo-launch.exe" Source="$(var.BinDir)\dynamazo-launch.exe" />
+        <File Id="CliExe" Name="dynamazo-cli.exe" Source="$(var.BinDir)\dynamazo-cli.exe" />
+        <File Id="IconFile" Name="dynamazo.ico" Source="$(var.RepoDir)\packaging\icons\dynamazo.ico" />
+        <File Id="LicenseFile" Name="LICENSE.txt" Source="$(var.RepoDir)\LICENSE" />
+        <File Id="NoticesFile" Name="THIRD-PARTY-NOTICES.txt" Source="$(var.RepoDir)\packaging\THIRD-PARTY-NOTICES.txt" />
+        <RemoveFolder Id="RemoveInstallDir" On="uninstall" />
+        <RemoveFolder Id="RemoveProgramsDir" Directory="ProgramsDir" On="uninstall" />
+      </Component>
+    </DirectoryRef>
+
+    <DirectoryRef Id="DocsDir">
+      <Component Id="Docs" Guid="96254bb4-0ce0-40ad-8134-f75e95e1d6cb" Win64="yes">
+        <RegistryValue Root="HKCU" Key="Software\Dynamazo\Install" Name="Docs" Type="integer" Value="1" KeyPath="yes" />
+        <File Id="UserGuide" Name="user-guide.html" Source="$(var.RepoDir)\docs\user-guide.html" />
+        <RemoveFolder Id="RemoveDocsDir" On="uninstall" />
+      </Component>
+    </DirectoryRef>
+
+    <DirectoryRef Id="PluginsDir">
+      <Component Id="Plugin" Guid="dc1206e7-f50f-43a6-ab30-32e100e3bad1" Win64="yes">
+        <RegistryValue Root="HKCU" Key="Software\Dynamazo\Install" Name="Plugin" Type="integer" Value="1" KeyPath="yes" />
+        <File Id="PluginWasm" Name="dynamazo_filter.wasm" Source="$(var.Wasm)" />
+        <RemoveFolder Id="RemovePluginsDir" On="uninstall" />
+      </Component>
+    </DirectoryRef>
+
+    <DirectoryRef Id="ProgramMenuFolder">
+      <Component Id="Shortcuts" Guid="7823349c-1887-4af2-9338-5acafecf4f28" Win64="yes">
+        <RegistryValue Root="HKCU" Key="Software\Dynamazo\Install" Name="Shortcuts" Type="integer" Value="1" KeyPath="yes" />
+        <Shortcut Id="DynamazoShortcut" Name="Dynamazo" Description="HDR photo editor"
+                  Target="[INSTALLDIR]dynamazo.exe" WorkingDirectory="INSTALLDIR" Icon="DynamazoIcon" />
+        <Shortcut Id="LinkedShortcut" Name="PhotoCraft (Dynamazo linked)"
+                  Description="Starts PhotoCraft linked to Dynamazo (Ctrl+Alt+D edits the current image)"
+                  Target="[INSTALLDIR]dynamazo-launch.exe" WorkingDirectory="INSTALLDIR" Icon="DynamazoIcon" />
+        <Shortcut Id="GuideShortcut" Name="Dynamazo User Guide" Target="[INSTALLDIR]docs\user-guide.html" />
+      </Component>
+    </DirectoryRef>
+
+    <!-- "Open with" only: a ProgID listed under each type's OpenWithProgids, never the type's default. -->
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="OpenWith" Guid="98edce9f-80cb-47fb-8b69-6cccad895892" Win64="yes">
+        <RegistryValue Root="HKCU" Key="Software\Classes\Dynamazo.Image" Type="string" Value="Image (Dynamazo)" KeyPath="yes" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Dynamazo.Image\DefaultIcon" Type="string" Value="[INSTALLDIR]dynamazo.ico" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Dynamazo.Image\shell\open" Name="FriendlyAppName" Type="string" Value="Dynamazo" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Dynamazo.Image\shell\open\command" Type="string" Value="&quot;[INSTALLDIR]dynamazo.exe&quot; &quot;%1&quot;" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Applications\dynamazo.exe" Name="FriendlyAppName" Type="string" Value="Dynamazo" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Applications\dynamazo.exe\shell\open\command" Type="string" Value="&quot;[INSTALLDIR]dynamazo.exe&quot; &quot;%1&quot;" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Applications\dynamazo.exe\SupportedTypes" Name=".jpg" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Applications\dynamazo.exe\SupportedTypes" Name=".jpeg" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Applications\dynamazo.exe\SupportedTypes" Name=".png" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Applications\dynamazo.exe\SupportedTypes" Name=".tif" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Applications\dynamazo.exe\SupportedTypes" Name=".tiff" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Applications\dynamazo.exe\SupportedTypes" Name=".rw2" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Applications\dynamazo.exe\SupportedTypes" Name=".dng" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Applications\dynamazo.exe\SupportedTypes" Name=".cr2" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Applications\dynamazo.exe\SupportedTypes" Name=".cr3" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Applications\dynamazo.exe\SupportedTypes" Name=".nef" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Applications\dynamazo.exe\SupportedTypes" Name=".arw" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Applications\dynamazo.exe\SupportedTypes" Name=".orf" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Applications\dynamazo.exe\SupportedTypes" Name=".raf" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Applications\dynamazo.exe\SupportedTypes" Name=".pef" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Applications\dynamazo.exe\SupportedTypes" Name=".srw" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\Applications\dynamazo.exe\SupportedTypes" Name=".exr" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\.jpg\OpenWithProgids" Name="Dynamazo.Image" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\.jpeg\OpenWithProgids" Name="Dynamazo.Image" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\.png\OpenWithProgids" Name="Dynamazo.Image" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\.tif\OpenWithProgids" Name="Dynamazo.Image" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\.tiff\OpenWithProgids" Name="Dynamazo.Image" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\.rw2\OpenWithProgids" Name="Dynamazo.Image" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\.dng\OpenWithProgids" Name="Dynamazo.Image" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\.cr2\OpenWithProgids" Name="Dynamazo.Image" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\.cr3\OpenWithProgids" Name="Dynamazo.Image" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\.nef\OpenWithProgids" Name="Dynamazo.Image" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\.arw\OpenWithProgids" Name="Dynamazo.Image" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\.orf\OpenWithProgids" Name="Dynamazo.Image" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\.raf\OpenWithProgids" Name="Dynamazo.Image" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\.pef\OpenWithProgids" Name="Dynamazo.Image" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\.srw\OpenWithProgids" Name="Dynamazo.Image" Type="string" Value="" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\.exr\OpenWithProgids" Name="Dynamazo.Image" Type="string" Value="" />
+      </Component>
+    </DirectoryRef>
+
+    <Feature Id="Main" Title="Dynamazo" Level="1">
+      <ComponentRef Id="AppFiles" />
+      <ComponentRef Id="Docs" />
+      <ComponentRef Id="Plugin" />
+      <ComponentRef Id="Shortcuts" />
+      <ComponentRef Id="OpenWith" />
+    </Feature>
+  </Product>
+</Wix>

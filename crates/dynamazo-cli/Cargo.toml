@@ -18,3 +18,7 @@ anyhow = { workspace = true }
 serde_json = "1"
 clap = { version = "4", features = ["derive"] }
 mimalloc = { version = "0.1", default-features = false }
+
+# Windows: name, version and icon inside the .exe (build.rs).
+[build-dependencies]
+winresource = "0.1"

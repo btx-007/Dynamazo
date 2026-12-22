@@ -74,7 +74,12 @@ fn main() -> eframe::Result {
             })
             .with_drag_and_drop(true),
         persist_window: false,
-        persistence_path: eframe::storage_dir("Dynamazo").map(|d| d.join("ui-state.ron")),
+        persistence_path: if std::env::var_os("DYNAMAZO_SCREENSHOT").is_some() {
+            // Pictures always start from a fresh layout and leave the user's alone.
+            Some(std::env::temp_dir().join(format!("dynamazo-shot-{}.ron", std::process::id())))
+        } else {
+            eframe::storage_dir("Dynamazo").map(|d| d.join("ui-state.ron"))
+        },
         ..Default::default()
     };
     eframe::run_native(

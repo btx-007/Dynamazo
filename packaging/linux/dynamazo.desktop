@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Dynamazo
+GenericName=HDR photo editor
+Comment=Merges exposure series and turns any brightness range into a picture
+Exec=dynamazo %F
+Icon=dynamazo
+Terminal=false
+Categories=Graphics;Photography;
+MimeType=image/jpeg;image/png;image/tiff;image/x-exr;image/x-adobe-dng;image/x-panasonic-rw2;image/x-canon-cr2;image/x-canon-cr3;image/x-nikon-nef;image/x-sony-arw;image/x-olympus-orf;image/x-pentax-pef;

@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<!-- Source of docs/user-guide.html. Edit this file, then run scripts/make-user-guide.ps1, which embeds the
+     pictures from docs/guide-img so the guide is a single file (Help > User guide opens it). -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dynamazo — User Guide</title>
+<style>
+  :root { color-scheme: light dark; --fg: #1d1d1f; --bg: #fafafa; --muted: #5f6368; --rule: #d9d9de; --accent: #0b6aa2; --key: #eceff3; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #e8e8ea; --bg: #1b1c1f; --muted: #a0a3a8; --rule: #34363b; --accent: #5fb0e4; --key: #2c2f35; } }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.55 "Segoe UI", system-ui, -apple-system, sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 32px 24px 64px; }
+  h1 { font-size: 2rem; margin: 0 0 4px; }
+  h2 { font-size: 1.35rem; margin: 40px 0 8px; padding-top: 12px; border-top: 1px solid var(--rule); }
+  h3 { font-size: 1.05rem; margin: 24px 0 4px; }
+  p.lead { color: var(--muted); margin-top: 0; }
+  a { color: var(--accent); }
+  figure { margin: 16px 0 24px; }
+  figure img { max-width: 100%; height: auto; border: 1px solid var(--rule); border-radius: 6px; display: block; }
+  figcaption { color: var(--muted); font-size: 0.9rem; margin-top: 6px; }
+  kbd { background: var(--key); border: 1px solid var(--rule); border-radius: 4px; padding: 0 5px; font: 0.88rem/1.6 Consolas, "SF Mono", monospace; }
+  code { font: 0.9rem Consolas, "SF Mono", monospace; background: var(--key); padding: 1px 4px; border-radius: 3px; word-break: break-all; }
+  table { border-collapse: collapse; width: 100%; margin: 8px 0 16px; }
+  td, th { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--rule); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+  nav ol { columns: 2; padding-left: 20px; }
+  .note { border-left: 3px solid var(--accent); padding: 4px 12px; margin: 12px 0; }
+</style>
+</head>
+<body>
+<main>
+<h1>Dynamazo</h1>
+<p class="lead">Merges differently exposed photos of one scene into a single picture that keeps the detail in the brightest and the darkest areas, and turns it into a natural or a dramatic image. It also works on single photos and links to PhotoCraft.</p>
+
+<nav>
+<ol>
+  <li><a href="#start">Getting started</a></li>
+  <li><a href="#shoot">Taking a series</a></li>
+  <li><a href="#merge">Merging photos</a></li>
+  <li><a href="#editor">The editor window</a></li>
+  <li><a href="#develop">Shaping the picture</a></li>
+  <li><a href="#local">Local adjustments</a></li>
+  <li><a href="#files">Saving and exporting</a></li>
+  <li><a href="#photocraft">Working with PhotoCraft</a></li>
+  <li><a href="#plugin">The PhotoCraft filter plug-in</a></li>
+  <li><a href="#keys">Keyboard shortcuts</a></li>
+  <li><a href="#help">Troubleshooting</a></li>
+  <li><a href="#remove">Removing Dynamazo</a></li>
+</ol>
+</nav>
+
+<h2 id="start">1. Getting started</h2>
+<p>Download the newest <code>Dynamazo-…-x64.msi</code> from the <a href="https://github.com/btx-007/Dynamazo/releases/latest">Releases page</a> and double-click it. It installs for your user only, without administrator rights; a newer version replaces the older one. If Windows says the publisher is unknown or that it protected your PC, choose <b>More info › Run anyway</b>.</p>
+<p>The installer adds three entries to the Start menu:</p>
+<ul>
+  <li><b>Dynamazo</b>: the editor on its own.</li>
+  <li><b>PhotoCraft (Dynamazo linked)</b>: starts PhotoCraft together with Dynamazo (<a href="#photocraft">section 8</a>).</li>
+  <li><b>Dynamazo User Guide</b>: this page (also <b>Help › User guide</b>).</li>
+</ul>
+<p>To begin, choose <b>Open…</b> or drag photos onto the window. <b>One photo</b> opens in the editor; <b>several photos</b> are treated as one series and open in the merge window. In Explorer, <b>Open with › Dynamazo</b> is there for single photos.</p>
+<p>Dynamazo reads camera RAW files from cameras with a standard (Bayer) sensor, JPEG, PNG, TIFF (8, 16 and 32 bit) and OpenEXR. It never becomes the default program for your photos, and it never changes the photos you open.</p>
+
+<h2 id="shoot">2. Taking a series</h2>
+<ul>
+  <li>Use your camera's exposure bracketing: three or five photos, 1 to 3 EV apart. The darkest one should show detail in the brightest area, the brightest one should show detail in the shadows.</li>
+  <li>Keep aperture and focus the same; let only the shutter speed change.</li>
+  <li>RAW files give the best result. A tripod helps, but hand-held series are lined up automatically.</li>
+</ul>
+
+<h2 id="merge">3. Merging photos</h2>
+<p><b>Find series…</b> looks through a folder and lists the photos that belong together. Pick one with <b>Open</b>, or open the photos yourself. A series has 2 to 9 photos, either all RAW or all developed files.</p>
+<figure>
+  <img src="guide-img/merge.jpg" alt="The merge window: three photos on the left, the merged preview in the middle, the options on the right">
+  <figcaption>The merge window with three photos, 2 EV apart.</figcaption>
+</figure>
+<ul>
+  <li><b>Photos</b> on the left: untick one to leave it out. A yellow triangle marks a photo that may cause trouble; rest the pointer on it to read why. If the files do not say how they were exposed, choose the <b>Exposure step</b> yourself.</li>
+  <li><b>Align photos</b> corrects small camera movements. Turn it off only if the preview looks better without it.</li>
+  <li><b>Remove ghosts</b> makes people, cars and leaves that moved appear only once. Lower the <b>Strength</b> if a quiet area becomes noisy.</li>
+  <li><b>Color fringes</b> removes thin coloured lines at hard edges. Hold the eye button to compare.</li>
+  <li><b>Exposure</b> only brightens or darkens the preview, so you can inspect dark and bright areas. It does not change the result.</li>
+</ul>
+<p>The loupe shows full detail under the pointer; click the picture to pin it. <b>Create HDR</b> merges at full size and opens the editor. <b>Back to merge</b> in the editor lets you change these options later and keeps your other settings.</p>
+
+<h2 id="editor">4. The editor window</h2>
+<figure>
+  <img src="guide-img/editor.jpg" alt="The editor: presets on the left, the picture in the middle, the settings on the right">
+  <figcaption>Split view: the original exposure on the left of the line, the result on the right.</figcaption>
+</figure>
+<ul>
+  <li><b>Left</b>: 32 presets with thumbnails, your own presets, <b>Last edits</b>, <b>History</b> and <b>Snapshots</b>. Rest the pointer on a preset to try it, click to apply it.</li>
+  <li><b>Middle</b>: the picture. Scroll to zoom, drag to move. <b>Single</b>, <b>Split</b> and <b>Side by side</b> choose the view; hold <b>Original</b> or <kbd>\</kbd> to see the picture without your changes. For a merged picture, the original is the reference exposure.</li>
+  <li><b>Right</b>: loupe, histogram and the settings. Double-click a slider to reset it; the round arrow resets a section.</li>
+  <li><b>Bottom</b>: size, the brightness range of the scene in EV, and <b>Export</b> (<b>Apply</b> and <b>Cancel</b> for a picture from PhotoCraft).</li>
+</ul>
+<p><b>Save preset…</b> keeps the current settings under <b>My presets</b>; presets can be exported and imported as files. A <b>snapshot</b> remembers one state of this picture so you can return to it.</p>
+
+<h2 id="develop">5. Shaping the picture</h2>
+<table>
+  <tr><th>Setting</th><th>What it does</th></tr>
+  <tr><td><b>Tone Compression</b></td><td>Fits the brightness range of the scene into the picture. Higher values darken bright areas and lift dark ones; negative values keep more of the original contrast.</td></tr>
+  <tr><td><b>Method Strength</b></td><td>How strongly the three choices below act.</td></tr>
+  <tr><td><b>Depth</b></td><td>Separates large areas from each other, such as sky, hills and foreground.</td></tr>
+  <tr><td><b>Detail</b></td><td>How clearly fine structures stand out, from Soft to Gritty.</td></tr>
+  <tr><td><b>Drama</b></td><td>The mood of the light, from Flat to Rough.</td></tr>
+  <tr><td><b>Tonality</b></td><td>Exposure, Shadows, Highlights, Contrast, Blacks, Whites and Structure.</td></tr>
+  <tr><td><b>Color</b></td><td>Saturation, Temperature and Tint.</td></tr>
+  <tr><td><b>Graduated filter</b></td><td>Changes the brightness of the upper and lower part, with a soft edge you can move and turn.</td></tr>
+  <tr><td><b>Vignette</b></td><td>Darkens or brightens the corners.</td></tr>
+  <tr><td><b>Levels &amp; Curves</b></td><td>Black point, midtones, white point, and a curve for all colours or for red, green and blue.</td></tr>
+</table>
+<p>A good order: pick a preset, set <b>Tone Compression</b> until sky and shadows both look right, choose Depth, Detail and Drama, then fine-tune the rest. If the result looks artificial, lower <b>Method Strength</b> first.</p>
+
+<h2 id="local">6. Local adjustments</h2>
+<p><b>+ Add Local Adjustment</b> changes only part of the picture. There are control points, lines and polygons, masks by brightness or colour, imported masks, and AI selections of objects, areas and distance.</p>
+<figure>
+  <img src="guide-img/local.jpg" alt="A control point on the blue cap with its sliders">
+  <figcaption>A control point makes the blue cap darker and more colourful. The red overlay shows where it acts.</figcaption>
+</figure>
+<ul>
+  <li>Click in the picture to place a point; it affects similar tones and colours inside its circle. Drag the circle to change its size.</li>
+  <li><kbd>Alt</kbd>+click places a neutral point that protects an area from other adjustments. <kbd>Esc</kbd> stops placing.</li>
+  <li><kbd>M</kbd> switches how the selected area is shown. <kbd>Delete</kbd> removes the selected adjustment; <kbd>Ctrl</kbd>+<kbd>C</kbd> and <kbd>Ctrl</kbd>+<kbd>V</kbd> copy and paste it.</li>
+  <li>The AI selections run on your computer. Dynamazo asks before it downloads a model for the first time (41 MB for objects and areas, 99 MB for depth); Silverazo and Colorazo share the same files. No photo is sent anywhere.</li>
+</ul>
+
+<h2 id="files">7. Saving and exporting</h2>
+<ul>
+  <li><b>Export…</b> (<kbd>Ctrl</kbd>+<kbd>E</kbd>) saves the finished picture as a 16-bit TIFF, JPEG or PNG.</li>
+  <li><b>File › Save and edit later…</b> saves a TIFF that also holds the merged scene and all settings. Open it again in Dynamazo to continue; other programs show the finished picture.</li>
+  <li><b>File › Export merged scene…</b> saves the merged scene before any toning, as a 32-bit TIFF or OpenEXR file, for use in other programs.</li>
+</ul>
+
+<h2 id="photocraft">8. Working with PhotoCraft</h2>
+<ol>
+  <li>Start PhotoCraft with the <b>PhotoCraft (Dynamazo linked)</b> shortcut. Installed sister apps (Silverazo, Colorazo) start with it in the background.</li>
+  <li>In PhotoCraft, open a photo and press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>D</kbd>. The picture appears in Dynamazo.</li>
+  <li>Adjust it and press <b>Apply</b>. A new layer <i>Dynamazo</i> appears in PhotoCraft; one undo there removes it. <b>Cancel</b> changes nothing.</li>
+</ol>
+<p>A picture you merged in Dynamazo goes the other way: <b>PhotoCraft › Open in PhotoCraft…</b> saves it as a 16-bit TIFF and opens it as a new document.</p>
+<p class="note">The link only works with a PhotoCraft started from one of the linked shortcuts, or with <b>PhotoCraft › Start PhotoCraft linked</b> in Dynamazo.</p>
+<p>With <b>File › Keep running in the notification area</b>, closing Dynamazo only hides it next to the clock, so <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>D</kbd> answers at once.</p>
+
+<h2 id="plugin">9. The PhotoCraft filter plug-in</h2>
+<p><b>Filter › Plug-ins › Dynamazo…</b> offers the looks and the main settings inside PhotoCraft, for a single photo. It is a quick helper, <b>weaker than the app</b>: PhotoCraft hands a plug-in only small pieces of the photo, so it cannot judge the whole brightness range. Gentle looks change bright skies less than the app does; strong looks come close. It cannot merge photos and has no local adjustments.</p>
+<p><b>To make PhotoCraft load it</b> (once): open <b>Preferences</b> (<kbd>Ctrl</kbd>+<kbd>K</kbd>) › <b>Plug-ins</b>, tick <b>Use additional plugins folder</b> and enter</p>
+<p><code>%LOCALAPPDATA%\Programs\Dynamazo\plugins</code></p>
+<p>(on most PCs <code>C:\Users\<i>your name</i>\AppData\Local\Programs\Dynamazo\plugins</code>), press OK and restart PhotoCraft. PhotoCraft takes only one additional folder: if you already use one for Silverazo or Colorazo, copy <code>dynamazo_filter.wasm</code> into that folder instead.</p>
+<p>It is slow on large photos: about half a minute for 16 megapixels. PhotoCraft stops every filter after 60 seconds, so use the app for photos above about 30 megapixels.</p>
+
+<h2 id="keys">10. Keyboard shortcuts</h2>
+<table>
+  <tr><th>Keys</th><th>Action</th></tr>
+  <tr><td><kbd>Ctrl</kbd>+<kbd>O</kbd></td><td>Open</td></tr>
+  <tr><td><kbd>Ctrl</kbd>+<kbd>E</kbd> or <kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>Export</td></tr>
+  <tr><td><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd></td><td>Undo / Redo</td></tr>
+  <tr><td><kbd>Ctrl</kbd>+<kbd>0</kbd> / <kbd>Ctrl</kbd>+<kbd>1</kbd></td><td>Whole picture / 100 %</td></tr>
+  <tr><td><kbd>Ctrl</kbd>+<kbd>+</kbd> / <kbd>Ctrl</kbd>+<kbd>-</kbd></td><td>Zoom in / out</td></tr>
+  <tr><td><kbd>F</kbd> or <kbd>F11</kbd></td><td>Full screen (<kbd>Esc</kbd> also ends it)</td></tr>
+  <tr><td><kbd>\</kbd> (hold)</td><td>Show the original</td></tr>
+  <tr><td><kbd>M</kbd></td><td>Switch the mask display of local adjustments</td></tr>
+  <tr><td><kbd>Delete</kbd>, <kbd>Ctrl</kbd>+<kbd>C</kbd> / <kbd>Ctrl</kbd>+<kbd>V</kbd></td><td>Delete, copy, paste the selected local adjustment</td></tr>
+  <tr><td><kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>D</kbd></td><td>Edit the current PhotoCraft picture (from PhotoCraft)</td></tr>
+</table>
+
+<h2 id="help">11. Troubleshooting</h2>
+<h3>A RAW file does not open</h3>
+<p>Dynamazo reads RAW files from cameras with a standard (Bayer) sensor. Other kinds, such as X-Trans sensors, are not supported yet, nor are RAW files that were already converted to RGB. Develop such photos to TIFF first; Dynamazo merges those too.</p>
+<h3>The merged picture looks blurred or doubled</h3>
+<p>The camera probably moved too much between the photos. Look for a yellow triangle in the merge window and leave that photo out.</p>
+<h3><kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>D</kbd> does nothing</h3>
+<p>PhotoCraft was probably started without the link. Close it and start it with <b>PhotoCraft (Dynamazo linked)</b>. If another program uses <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>D</kbd>, Dynamazo says so when it starts; use <b>PhotoCraft › Get picture from PhotoCraft</b> instead. If PhotoCraft is installed somewhere unusual, set <code>photocraft_exe</code> in <code>%APPDATA%\azo-link\link.json</code>.</p>
+<h3>The plug-in reports "exceeded its instruction budget"</h3>
+<p>PhotoCraft 0.24.6 sometimes stops a plug-in with this message right at the start, without a real reason. Run the filter again.</p>
+<h3>The plug-in reports "exceeded its time budget"</h3>
+<p>The photo is too large for PhotoCraft's 60-second limit. Use the app instead.</p>
+<h3>Where are my settings?</h3>
+<p>Preferences, your presets and Last edits are stored in <code>%APPDATA%\dynamazo\Dynamazo</code>. Removing Dynamazo leaves them in place.</p>
+
+<h2 id="remove">12. Removing Dynamazo</h2>
+<p>Open Windows <b>Settings › Apps › Installed apps</b>, find <b>Dynamazo</b> and choose <b>Uninstall</b>. This removes the programs, the shortcuts and the <b>Open with</b> entry. Silverazo and Colorazo keep working. If you pointed PhotoCraft's additional plug-ins folder at Dynamazo, untick it in PhotoCraft's Preferences.</p>
+
+<p style="margin-top:48px;color:var(--muted);font-size:0.9rem">Dynamazo is free software under the Apache License 2.0. RAW files are read with rawler (LGPL 2.1); the licences of all components are in <code>THIRD-PARTY-NOTICES.txt</code> in the program folder. Dynamazo is an independent project, not affiliated with any maker of photo-editing software.</p>
+</main>
+</body>
+</html>

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=PhotoCraft (Dynamazo linked)
+Comment=Starts PhotoCraft linked to Dynamazo; Ctrl+Alt+D edits the current image
+Exec=dynamazo-launch
+Icon=dynamazo
+Terminal=false
+Categories=Graphics;Photography;
