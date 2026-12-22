@@ -9,6 +9,8 @@ license.workspace = true
 default = ["std"]
 # `std` adds multi-threading. Without it the crate is no_std + alloc.
 std = ["azo-core/std"]
+# Exact float operations from the standard library, no threads (the wasm plug-in).
+std-math = ["azo-core/std-math"]
 
 [dependencies]
 azo-core = { workspace = true }

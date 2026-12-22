@@ -108,3 +108,19 @@ Where the code differs from the first design, or a constant was chosen by lookin
   snapshots and the history restore them.
 - **AI masks** (object, area, depth) use the models shared by all azo apps in `<data dir>/azo/models`; they are
   downloaded only after the user agrees. The models look at the default rendering of the preview.
+
+## Plug-in (phase 9, on trial)
+- **What it does:** tone compression, method and looks on one finished photo, inside PhotoCraft
+  (`plugins/dynamazo-filter`, engine in `dynamazo-core/src/lite.rs`). No merging, no local adjustments.
+- **Weaker than the app:** PhotoCraft hands over tiles with at most 256 px of border, so the large smoothing size is
+  limited to 256 / 2.75 = 93 px (the app uses 8 % of the short side, 276 px on a 16-megapixel photo) and the medium
+  one follows at a smaller size *(tune)*. The brightness range of the whole photo cannot be measured, so contrasty
+  photos are not compressed automatically. Seen on three photos (city sunset, church against a grey sky, park): "01
+  Balanced" and "15 Wide Valley" leave the sky brighter than the app does; "26 Full Force" is close to the app.
+- **Same result as our renderer:** PhotoCraft's own output and `dynamazo-cli lite` differ by at most 0.5/255
+  (rounding), so tiles show no seams.
+- **Speed:** 16 megapixels take 26 to 28 s in PhotoCraft 0.24.6 on a 6-core laptop (48 s before only the inside of a
+  tile was toned). PhotoCraft stops plug-ins after 60 s; by proportion that is reached at about 35 megapixels.
+- **Quick log2 and power:** `tone.rs` has its own versions, for the app as well (errors below 3e-6 EV and 1e-6).
+- **Occasional failure in PhotoCraft** ("exceeded its instruction budget"): seen once with this plug-in. It comes from
+  PhotoCraft, see `photocraft-api-findings.md` in Silverazo.

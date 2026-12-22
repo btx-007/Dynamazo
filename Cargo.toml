@@ -7,6 +7,7 @@ members = [
     "crates/dynamazo-cli",
     "crates/dynamazo-app",
     "crates/dynamazo-launch",
+    "plugins/dynamazo-filter",
 ]
 
 [workspace.package]

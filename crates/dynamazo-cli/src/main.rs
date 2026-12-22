@@ -3,7 +3,9 @@
 mod look;
 
 use anyhow::Result;
+use azo_core::color::{linear_to_srgb, srgb_to_linear};
 use clap::{Parser, Subcommand};
+use dynamazo_core::lite::{self, LiteParams, Tile};
 use dynamazo_core::Source;
 use dynamazo_merge::series::{name, open_single, shot_info};
 use dynamazo_merge::{MergeOptions, Series};
@@ -72,6 +74,18 @@ enum Cmd {
         out: PathBuf,
         #[command(flatten)]
         look: Look,
+    },
+    /// Render a photo exactly as the PhotoCraft plug-in does
+    Lite {
+        file: PathBuf,
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Plug-in parameters as JSON, e.g. '{"look":"10 Heavy Sky","shadows":20}'
+        #[arg(long, default_value = "{}")]
+        params: String,
+        /// Make the saved picture smaller (long side in pixels)
+        #[arg(long)]
+        size: Option<u32>,
     },
 }
 
@@ -150,6 +164,29 @@ fn main() -> Result<()> {
             let (img, raw) = open_single(&file)?;
             let source = if raw { Source::Scene } else { Source::Photo };
             look.finish(&img, source, &out)
+        }
+        Cmd::Lite {
+            file,
+            out,
+            params,
+            size,
+        } => {
+            let p: LiteParams = serde_json::from_str(&params)?;
+            let img = open_single(&file)?.0;
+            let mut buf: Vec<f32> = img
+                .data
+                .iter()
+                .flatten()
+                .map(|&v| linear_to_srgb(v))
+                .collect();
+            lite::render_tile(&mut buf, 3, true, &Tile::whole(img.w, img.h), &p)
+                .map_err(|e| anyhow::anyhow!("cannot render: {e:?}"))?;
+            let mut res = img;
+            for (d, s) in res.data.iter_mut().zip(buf.as_chunks::<3>().0) {
+                *d = s.map(srgb_to_linear);
+            }
+            let res = res.downscale_to(size.unwrap_or(u32::MAX));
+            azo_io::save(&out, &res, azo_io::SaveOptions::default())
         }
     }
 }

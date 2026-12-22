@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+pub mod lite;
 pub mod local;
 pub mod presets;
 pub mod screen;

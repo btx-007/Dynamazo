@@ -5,13 +5,15 @@ natural-looking image. Sister app of [Silverazo](https://github.com/btx-007/Silv
 [Colorazo](https://github.com/btx-007/Colorazo).
 
 **Status:** early development. The merge engine, tone mapping, the editor with presets and local adjustments, the merge window
-and the PhotoCraft link (Ctrl+Alt+D, `dynamazo-launch`) work; the filter plug-in and installers follow.
+and the PhotoCraft link (Ctrl+Alt+D, `dynamazo-launch`) work, and a small filter plug-in for PhotoCraft
+is on trial; installers follow.
 
 ```
 dynamazo-cli info  P1.RW2 P2.RW2 P3.RW2
 dynamazo-cli merge P1.RW2 P2.RW2 P3.RW2 -o result.tif --depth strong --detail clear
 dynamazo-cli merge P1.RW2 P2.RW2 P3.RW2 -o result.jpg --scene-out scene.exr
 dynamazo-cli apply photo.jpg -o result.jpg --shadows 30
+dynamazo-cli lite  photo.jpg -o result.jpg --params '{"look":"10 Heavy Sky"}'   # as the plug-in renders
 ```
 
 Reads camera RAW files (standard Bayer sensors), JPEG, TIFF (8/16/32-bit), PNG and OpenEXR. The merged scene can be saved

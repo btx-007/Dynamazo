@@ -21,9 +21,9 @@ use azo_core::tables::PowFixed;
 /// Smallest light value that is told apart from black.
 const FLOOR: f32 = 1.0 / 4096.0;
 /// Sizes of fine, medium and large details, % of the short side *(tune)*.
-const RADII: [f32; 3] = [0.4, 2.0, 8.0];
+pub(crate) const RADII: [f32; 3] = [0.4, 2.0, 8.0];
 /// Edges stronger than about the square root of this many EV² stay in the base *(tune)*.
-const EDGE: f32 = 0.15;
+pub(crate) const EDGE: f32 = 0.15;
 /// Brightness range of the base that fits a picture, in EV *(tune)*.
 const TARGET: f32 = 6.2;
 /// Middle grey of the picture.
@@ -46,11 +46,30 @@ const DETAIL_LIMIT: [f32; 3] = [0.5, 0.5, 0.6];
 /// Extra detail fades out towards this log2 brightness, where noise lives *(tune)*.
 const NOISE: (f32, f32) = (-11.0, -8.0);
 
+/// log2 of a positive, normal number (error below 3e-6 EV for −14..14 EV). Much cheaper than the library's.
+#[inline]
 fn log2(v: f32) -> f32 {
-    libm::log2f(v)
+    // Mantissa in √½..√2, exponent beside it.
+    const HALF_ROOT: u32 = 0x3f35_04f3;
+    let b = v.to_bits().wrapping_sub(HALF_ROOT);
+    let e = (b as i32) >> 23;
+    let m = f32::from_bits((b & 0x007f_ffff) + HALF_ROOT);
+    let t = (m - 1.0) / (m + 1.0);
+    let q = t * t;
+    let series = t * (2.0 + q * (2.0 / 3.0 + q * (2.0 / 5.0 + q * (2.0 / 7.0))));
+    e as f32 + series * core::f32::consts::LOG2_E
 }
+
+/// 2 to the power `v` (relative error below 1e-6), for `v` within ±125.
+#[inline]
 fn exp2(v: f32) -> f32 {
-    expf(v * core::f32::consts::LN_2)
+    let v = v.clamp(-125.0, 125.0);
+    let i = (v + 126.5) as i32 - 126;
+    let u = (v - i as f32) * core::f32::consts::LN_2;
+    let p = 1.0
+        + u * (1.0
+            + u * (0.5 + u * (1.0 / 6.0 + u * (1.0 / 24.0 + u * (1.0 / 120.0 + u / 720.0)))));
+    p * f32::from_bits(((i + 127) as u32) << 23)
 }
 
 /// What the numbers in the image mean.
@@ -85,7 +104,7 @@ pub struct Layers {
 }
 
 /// Channel factors for Temperature (+ warmer) and Tint (+ magenta); grey keeps its brightness.
-fn white_balance(s: &Develop) -> [f32; 3] {
+pub(crate) fn white_balance(s: &Develop) -> [f32; 3] {
     wb_gains(s.temperature / 100.0, s.tint / 100.0)
 }
 
@@ -111,8 +130,7 @@ impl Layers {
         let mut x = GrayF32::new(scene.w, scene.h);
         par::for_each_chunk_mut(&mut x.data, |start, chunk| {
             for (v, p) in chunk.iter_mut().zip(&scene.data[start..]) {
-                let l = luma709([p[0] * gains[0], p[1] * gains[1], p[2] * gains[2]]);
-                *v = log2(l.max(0.0) + FLOOR);
+                *v = log_light(*p, gains);
             }
         });
         let smooth = RADII.map(|r| {
@@ -127,6 +145,38 @@ impl Layers {
             source,
             gains,
         }
+    }
+}
+
+impl Layers {
+    /// Ready-made parts for a finished photo that is rendered in tiles.
+    pub(crate) fn of_tile(x: GrayF32, smooth: [GrayF32; 3], gains: [f32; 3]) -> Self {
+        Self {
+            x,
+            smooth,
+            stats: photo_stats(),
+            source: Source::Photo,
+            gains,
+        }
+    }
+}
+
+/// log2 brightness of a linear pixel after white balance.
+#[inline]
+pub(crate) fn log_light(p: [f32; 3], gains: [f32; 3]) -> f32 {
+    let l = luma709([p[0] * gains[0], p[1] * gains[1], p[2] * gains[2]]);
+    log2(l.max(0.0) + FLOOR)
+}
+
+/// Fixed numbers for a finished photo that cannot be measured as a whole (the plug-in's tiles): its tones
+/// reach from white down to exactly the range that fits, so no setting means no change.
+fn photo_stats() -> SceneStats {
+    let anchor = log2(GREY + FLOOR);
+    let high = log2(1.0 + FLOOR) - anchor;
+    SceneStats {
+        anchor,
+        low: high - TARGET,
+        high,
     }
 }
 
@@ -614,7 +664,18 @@ pub fn render_region_with(
     f: Option<&Fields>,
 ) -> ImageF32 {
     let r = r.clip(scene.w, scene.h);
-    let canvas = region_canvas(scene, r);
+    render_part(scene, l, set, r, region_canvas(scene, r), f)
+}
+
+/// Region `r` of `scene`, whose top left pixel sits at `canvas`'s offset on the whole picture.
+pub(crate) fn render_part(
+    scene: &ImageF32,
+    l: &Layers,
+    set: &Develop,
+    r: Region,
+    canvas: Canvas,
+    f: Option<&Fields>,
+) -> ImageF32 {
     let pass = Pass::new(scene, l, set, canvas, (r.w as usize, r.h as usize), f);
     let mut out = ImageF32::new(r.w, r.h);
     let w = r.w.max(1) as usize;

@@ -2,10 +2,10 @@
 
 use alloc::format;
 use alloc::string::String;
-pub use azo_core::settings::{CurveChannel, Curves, Levels};
+pub use azo_core::settings::{CurveChannel, Curves, Levels, Range};
 use azo_core::settings::{
-    Range, LEVELS_HIGHLIGHTS_RANGE, LEVELS_MIDTONES_RANGE, LEVELS_SHADOWS_RANGE,
-    VIGNETTE_AMOUNT_RANGE, VIGNETTE_CENTER_RANGE, VIGNETTE_SHAPE_RANGE, VIGNETTE_SIZE_RANGE,
+    LEVELS_HIGHLIGHTS_RANGE, LEVELS_MIDTONES_RANGE, LEVELS_SHADOWS_RANGE, VIGNETTE_AMOUNT_RANGE,
+    VIGNETTE_CENTER_RANGE, VIGNETTE_SHAPE_RANGE, VIGNETTE_SIZE_RANGE,
 };
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +14,10 @@ pub const SLIDER: (f32, f32) = (-100.0, 100.0);
 pub const STRENGTH: (f32, f32) = (0.0, 100.0);
 /// The sliders of a local adjustment: changes added to the global ones.
 pub const LOCAL: Range = Range::new(-100.0, 100.0, 0.0);
+/// The plug-in's Strength: opacity of the result over the original, %.
+pub const LITE_STRENGTH: Range = Range::new(0.0, 100.0, 100.0);
+/// The plug-in's sliders: changes added to the look's values.
+pub const LITE_ADJUST: Range = Range::new(-100.0, 100.0, 0.0);
 /// Exposure at slider value 100, in EV.
 pub const EXPOSURE_EV: f32 = 4.0;
 /// Graduated filter: Upper and Lower (100 = 2 EV), Blend, Shift and Rotation.

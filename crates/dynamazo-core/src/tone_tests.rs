@@ -310,3 +310,13 @@ fn settings_survive_a_file_and_text() {
     let part: Develop = serde_json::from_str(r#"{"exposure": 10}"#).unwrap();
     assert_eq!(part, with(|d| d.exposure = 10.0));
 }
+
+#[test]
+fn quick_log_and_power_are_exact_enough() {
+    for i in -1400..1400 {
+        let e = i as f32 / 100.0;
+        let v = libm::exp2f(e);
+        assert!((exp2(e) / v - 1.0).abs() < 1e-6, "exp2 {e}");
+        assert!((log2(v) - e).abs() < 3e-6, "log2 {v}");
+    }
+}
