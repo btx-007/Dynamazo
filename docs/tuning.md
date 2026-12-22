@@ -109,7 +109,7 @@ Where the code differs from the first design, or a constant was chosen by lookin
 - **AI masks** (object, area, depth) use the models shared by all azo apps in `<data dir>/azo/models`; they are
   downloaded only after the user agrees. The models look at the default rendering of the preview.
 
-## Plug-in (phase 9, on trial)
+## Plug-in (phase 9)
 - **What it does:** tone compression, method and looks on one finished photo, inside PhotoCraft
   (`plugins/dynamazo-filter`, engine in `dynamazo-core/src/lite.rs`). No merging, no local adjustments.
 - **Weaker than the app:** PhotoCraft hands over tiles with at most 256 px of border, so the large smoothing size is

@@ -5,8 +5,8 @@ natural-looking image. Sister app of [Silverazo](https://github.com/btx-007/Silv
 [Colorazo](https://github.com/btx-007/Colorazo).
 
 **Status:** early development. The merge engine, tone mapping, the editor with presets and local adjustments, the merge window
-and the PhotoCraft link (Ctrl+Alt+D, `dynamazo-launch`) work, and a small filter plug-in for PhotoCraft
-is on trial; installers follow.
+and the PhotoCraft link (Ctrl+Alt+D, `dynamazo-launch`) work, and so does a small filter plug-in for
+PhotoCraft (single photos, weaker than the app); installers follow.
 
 ```
 dynamazo-cli info  P1.RW2 P2.RW2 P3.RW2
