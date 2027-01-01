@@ -40,7 +40,7 @@ impl ShotInfo {
     /// Light collected relative to 1 s, f/1, ISO 100; `None` when the file does not say.
     pub fn exposure(&self) -> Option<f64> {
         let (t, n, iso) = (self.time?, self.f_number?, self.iso?);
-        (t > 0.0 && n > 0.0 && iso > 0.0).then(|| t * iso / 100.0 / (n * n))
+        (t > 0.0 && n > 0.0 && iso > 0.0).then_some(t * iso / 100.0 / (n * n))
     }
 }
 
