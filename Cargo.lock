@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "azo-ai"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "azo-core"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "libm",
  "rayon",
@@ -276,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "azo-io"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "azo-core",
@@ -288,7 +288,7 @@ dependencies = [
 
 [[package]]
 name = "azo-link"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "directories",
@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "azo-ui"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "azo-core",
  "egui",
@@ -1075,7 +1075,7 @@ checksum = "e1d926b4d407d372f141f93bb444696142c29d32962ccbd3531117cf3aa0bfa9"
 
 [[package]]
 name = "dynamazo-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "azo-ai",
@@ -1102,7 +1102,7 @@ dependencies = [
 
 [[package]]
 name = "dynamazo-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "azo-core",
@@ -1117,7 +1117,7 @@ dependencies = [
 
 [[package]]
 name = "dynamazo-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "azo-core",
  "libm",
@@ -1127,7 +1127,7 @@ dependencies = [
 
 [[package]]
 name = "dynamazo-filter"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "dynamazo-core",
  "serde",
@@ -1137,7 +1137,7 @@ dependencies = [
 
 [[package]]
 name = "dynamazo-launch"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "azo-link",
  "winresource",
@@ -1145,7 +1145,7 @@ dependencies = [
 
 [[package]]
 name = "dynamazo-merge"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "azo-core",
@@ -1157,7 +1157,7 @@ dependencies = [
 
 [[package]]
 name = "dynamazo-raw"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "azo-core",
