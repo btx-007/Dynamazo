@@ -5,7 +5,7 @@ use crate::{Frame, MergeOptions};
 use anyhow::{bail, Context, Result};
 use azo_core::color::linear_to_srgb;
 use azo_core::image::ImageF32;
-use dynamazo_raw::{is_raw, orient, read_info, RawShot, ShotInfo};
+use dynamazo_raw::{is_raw, read_info, RawShot, ShotInfo};
 use std::path::{Path, PathBuf};
 
 pub const MAX_PHOTOS: usize = 9;
@@ -202,7 +202,7 @@ impl Series {
     pub fn frame(&self, i: usize, wb: [f32; 3]) -> Result<Frame> {
         let path = &self.shots[i].path;
         if !is_raw(path) {
-            return load_developed(path, self.shots[i].info.orientation);
+            return load_developed(path);
         }
         let d = RawShot::open(path)?
             .develop(wb)
@@ -287,7 +287,7 @@ pub fn open_single(path: &Path) -> Result<(ImageF32, bool)> {
         let r = RawShot::open(path)?;
         return Ok((r.develop(r.white_balance())?.image, true));
     }
-    let f = load_developed(path, shot_info(path)?.orientation)?;
+    let f = load_developed(path)?;
     Ok((f.image, false))
 }
 
@@ -310,14 +310,14 @@ pub fn name(p: &Path) -> String {
         .into_owned()
 }
 
-fn load_developed(path: &Path, orientation: u16) -> Result<Frame> {
+/// A developed photo (JPEG, PNG, TIFF). `azo_io` already turns it upright.
+fn load_developed(path: &Path) -> Result<Frame> {
     let image = azo_io::load(path)?.image;
     let level = image
         .data
         .iter()
         .map(|p| (linear_to_srgb(p[0].max(p[1]).max(p[2]).clamp(0.0, 1.0)) * 255.0 + 0.5) as u8)
         .collect();
-    let (image, level) = orient(image, level, orientation);
     Ok(Frame {
         image,
         level,
